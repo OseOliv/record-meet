@@ -156,6 +156,7 @@ def test_preflight_missing_hf_token_and_database_url_warn_without_blocking() -> 
     assert hf_check.status == PreflightStatus.WARN
     assert hf_check.hint is not None
     assert "pyannote/speaker-diarization-3.1" in hf_check.hint
+    assert "pyannote/segmentation-3.0" in hf_check.hint
     assert ".env.example" in hf_check.hint
 
     db_check = by_name["database_url"]

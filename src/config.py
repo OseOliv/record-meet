@@ -35,6 +35,9 @@ class Settings(BaseSettings):
     data_dir: Path = Path("./data")
     save_wav: bool = False
     hf_token: SecretStr | None = None
+    diarization_model: str = Field(default="pyannote/speaker-diarization-3.1", min_length=1)
+    diarization_embedding_model: str | None = None
+    diarization_similarity_threshold: float = Field(default=0.75, ge=0.0, le=1.0)
 
     @field_validator("device", mode="before")
     @classmethod
@@ -43,14 +46,19 @@ class Settings(BaseSettings):
             return value.strip().lower()
         return value
 
-    @field_validator("host", "whisper_language", mode="before")
+    @field_validator("host", "whisper_language", "diarization_model", mode="before")
     @classmethod
     def _strip_required_str(cls, value: Any) -> Any:
         if isinstance(value, str):
             return value.strip()
         return value
 
-    @field_validator("whisper_model", "whisper_compute_type", mode="before")
+    @field_validator(
+        "whisper_model",
+        "whisper_compute_type",
+        "diarization_embedding_model",
+        mode="before",
+    )
     @classmethod
     def _empty_str_to_none(cls, value: Any) -> Any:
         if isinstance(value, str):
@@ -129,6 +137,8 @@ class Settings(BaseSettings):
             "whisper_model": self.effective_whisper_model,
             "whisper_compute_type": self.effective_whisper_compute_type,
             "whisper_language": self.whisper_language,
+            "diarization_model": self.diarization_model,
+            "diarization_similarity_threshold": f"{self.diarization_similarity_threshold:.2f}",
             "host": self.host,
             "port": str(self.port),
             "data_dir": str(self.data_dir),

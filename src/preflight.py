@@ -219,7 +219,7 @@ def _check_hf_token(settings: Settings) -> PreflightCheck:
         message="HF_TOKEN is not set; speaker diarization with pyannote.audio will not work.",
         hint=(
             "Set HF_TOKEN in .env (see .env.example) after accepting the license for "
-            "pyannote/speaker-diarization-3.1 on Hugging Face."
+            "pyannote/speaker-diarization-3.1 and pyannote/segmentation-3.0 on Hugging Face."
         ),
     )
 
