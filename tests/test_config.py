@@ -27,6 +27,9 @@ def test_cuda_defaults() -> None:
     assert settings.data_dir == Path("./data")
     assert settings.save_wav is False
     assert settings.has_hf_token is False
+    assert settings.diarization_model == "pyannote/speaker-diarization-3.1"
+    assert settings.diarization_embedding_model is None
+    assert settings.diarization_similarity_threshold == 0.75
 
 
 def test_cpu_defaults() -> None:
@@ -144,7 +147,7 @@ def test_database_url_credentials_never_leak_in_repr_str_or_public_summary() -> 
     assert all(db_secret not in value for value in summary.values())
 
 
-@pytest.mark.parametrize("field_name", ["host", "whisper_language"])
+@pytest.mark.parametrize("field_name", ["host", "whisper_language", "diarization_model"])
 def test_empty_or_whitespace_required_strings_rejected(field_name: str) -> None:
     with pytest.raises(ValidationError):
         _make_settings(**{field_name: "   "})
@@ -153,6 +156,29 @@ def test_empty_or_whitespace_required_strings_rejected(field_name: str) -> None:
 
 
 def test_host_and_whisper_language_are_stripped() -> None:
-    settings = _make_settings(host=" 0.0.0.0 ", whisper_language=" pt ")
+    settings = _make_settings(
+        host=" 0.0.0.0 ",
+        whisper_language=" pt ",
+        diarization_model=" pyannote/speaker-diarization-3.1 ",
+        diarization_embedding_model="   ",
+    )
     assert settings.host == "0.0.0.0"
     assert settings.whisper_language == "pt"
+    assert settings.diarization_model == "pyannote/speaker-diarization-3.1"
+    assert settings.diarization_embedding_model is None
+
+
+@pytest.mark.parametrize("threshold", [-0.01, 1.01, float("nan"), float("inf")])
+def test_invalid_diarization_similarity_threshold_rejected(threshold: float) -> None:
+    with pytest.raises(ValidationError):
+        _make_settings(diarization_similarity_threshold=threshold)
+
+
+def test_diarization_fields_in_public_summary() -> None:
+    settings = _make_settings(
+        diarization_model="pyannote/speaker-diarization-3.1",
+        diarization_similarity_threshold=0.78,
+    )
+    summary = settings.public_summary()
+    assert summary["diarization_model"] == "pyannote/speaker-diarization-3.1"
+    assert summary["diarization_similarity_threshold"] == "0.78"

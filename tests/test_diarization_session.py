@@ -1,0 +1,328 @@
+"""Tests for SpeakerDiarizationSession (enrollment, retroactive updates, degraded mode, stream)."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+from typing import Any
+
+import numpy as np
+import pytest
+
+from diarization.engine import PyannoteDiarizer
+from diarization.models import (
+    DiarizationConfig,
+    DiarizationStatusEvent,
+    DiarizedSegment,
+    GatedModelAccessError,
+    MissingHFTokenError,
+    VoiceDetectedEvent,
+    VoiceRenamedEvent,
+)
+from diarization.session import SpeakerDiarizationSession
+from transcription.models import TranscribedSegment
+
+
+class _VectorMapExtractor:
+    """Fake embedding extractor that returns a speaker vector keyed by the audio's first sample."""
+
+    def __init__(self, mapping: dict[int, np.ndarray]) -> None:
+        self._mapping = mapping
+
+    def __call__(self, waveform: Any) -> np.ndarray:
+        key = int(round(float(waveform[0, 0, 0].item()) * 10))
+        return self._mapping[key][None, :]
+
+
+class _MinimalPipeline:
+    def __init__(self, embedding: Any) -> None:
+        self._embedding = embedding
+
+    def to(self, _device: Any) -> _MinimalPipeline:
+        return self
+
+
+def _make_segment(
+    sequence: int,
+    t_ini: float,
+    t_fim: float,
+    text: str,
+    *,
+    speaker_code: int = 1,
+    duration_samples: int = 16000,
+) -> TranscribedSegment:
+    audio = np.full(duration_samples, speaker_code / 10.0, dtype=np.float32)
+    return TranscribedSegment(
+        sequence=sequence,
+        t_ini=t_ini,
+        t_fim=t_fim,
+        text=text,
+        audio=audio,
+        sample_rate=16000,
+        language="pt",
+    )
+
+
+def _make_diarizer(
+    mapping: dict[int, np.ndarray],
+    *,
+    config: DiarizationConfig | None = None,
+) -> PyannoteDiarizer:
+    cfg = config or DiarizationConfig(device="cpu", hf_token="hf_valid_token")
+    pipeline = _MinimalPipeline(_VectorMapExtractor(mapping))
+    return PyannoteDiarizer(cfg, pipeline_factory=lambda *_a, **_kw: pipeline)
+
+
+class TestDegradedAndStrictModes:
+    def test_missing_hf_token_enters_degraded_mode_without_blocking_transcription(self) -> None:
+        statuses: list[DiarizationStatusEvent] = []
+        emitted: list[DiarizedSegment] = []
+
+        session = SpeakerDiarizationSession(
+            DiarizationConfig(device="cpu", hf_token=None, allow_degraded_mode=True),
+            on_status=statuses.append,
+            on_segment=emitted.append,
+        )
+        resolution = session.load_sync()
+        assert resolution is None
+        assert session.is_degraded is True
+        assert session.degraded_reason is not None
+        assert len(statuses) == 1
+        assert statuses[0].status == "degraded"
+        assert statuses[0].error_code == "missing_hf_token"
+
+        seg = _make_segment(0, 1.0, 3.0, "Olá equipe")
+        diarized = session.process_segment_sync(seg)
+        assert diarized.degraded is True
+        assert diarized.voice_id is None
+        assert diarized.speaker_name == "Desconhecido"
+        assert diarized.text == "Olá equipe"
+        assert diarized.t_ini == 1.0 and diarized.t_fim == 3.0
+        assert len(emitted) == 1
+        assert len(session.segments) == 1
+
+    def test_gated_model_error_enters_degraded_mode_on_first_segment(self) -> None:
+        statuses: list[DiarizationStatusEvent] = []
+        diarizer = PyannoteDiarizer(
+            DiarizationConfig(device="cpu", hf_token="hf_valid", allow_degraded_mode=True),
+            pipeline_factory=lambda *_a, **_kw: None,
+        )
+        session = SpeakerDiarizationSession(diarizer=diarizer, on_status=statuses.append)
+
+        diarized = session.process_segment_sync(_make_segment(0, 0.0, 2.0, "Teste"))
+        assert session.is_degraded is True
+        assert diarized.degraded is True
+        assert diarized.speaker_name == "Desconhecido"
+        assert statuses[0].status == "degraded"
+        assert statuses[0].error_code == "gated_model_access"
+
+    def test_strict_mode_emits_error_status_and_propagates_exception(self) -> None:
+        statuses: list[DiarizationStatusEvent] = []
+        session = SpeakerDiarizationSession(
+            DiarizationConfig(device="cpu", hf_token=None, allow_degraded_mode=False),
+            on_status=statuses.append,
+        )
+        with pytest.raises(MissingHFTokenError):
+            session.load_sync()
+        assert session.is_degraded is False
+        assert statuses[0].status == "error"
+        assert statuses[0].error_code == "missing_hf_token"
+
+        strict_gated = SpeakerDiarizationSession(
+            diarizer=PyannoteDiarizer(
+                DiarizationConfig(device="cpu", hf_token="hf_valid", allow_degraded_mode=False),
+                pipeline_factory=lambda *_a, **_kw: None,
+            )
+        )
+        with pytest.raises(GatedModelAccessError):
+            strict_gated.load_sync()
+
+
+class TestMultiSpeakerAndEnrollment:
+    def test_three_speakers_short_utterance_and_retroactive_enrollment(self) -> None:
+        mapping = {
+            1: np.array([1.0, 0.0, 0.0], dtype=np.float32),
+            2: np.array([0.0, 1.0, 0.0], dtype=np.float32),
+            3: np.array([0.0, 0.0, 1.0], dtype=np.float32),
+        }
+        detected: list[VoiceDetectedEvent] = []
+        renamed: list[VoiceRenamedEvent] = []
+        statuses: list[DiarizationStatusEvent] = []
+
+        session = SpeakerDiarizationSession(
+            diarizer=_make_diarizer(mapping),
+            on_voice_detected=detected.append,
+            on_voice_renamed=renamed.append,
+            on_status=statuses.append,
+        )
+
+        s0 = session.process_segment_sync(_make_segment(0, 0.0, 2.0, "Oi", speaker_code=1))
+        s1 = session.process_segment_sync(_make_segment(1, 2.0, 4.0, "Tudo bem?", speaker_code=2))
+        s2 = session.process_segment_sync(_make_segment(2, 4.0, 6.0, "Sim!", speaker_code=1))
+        # Short utterance (< 0.4s) should NOT create a spurious voice
+        s3 = session.process_segment_sync(
+            _make_segment(3, 6.0, 6.2, "hm", speaker_code=3, duration_samples=3200)
+        )
+        s4 = session.process_segment_sync(_make_segment(4, 7.0, 9.0, "Vamos lá", speaker_code=3))
+
+        assert statuses[0].status == "ready"
+        assert s0.voice_id == "Voz 1" and s0.is_new_voice is True
+        assert s1.voice_id == "Voz 2" and s1.is_new_voice is True
+        assert s2.voice_id == "Voz 1" and s2.is_new_voice is False
+        assert s3.voice_id is None and s3.speaker_name == "Desconhecido" and s3.degraded is False
+        assert s4.voice_id == "Voz 3" and s4.is_new_voice is True
+        assert [ev.voice_id for ev in detected] == ["Voz 1", "Voz 2", "Voz 3"]
+
+        # Enroll Voz 1 -> "Ana" and verify retroactive update of s0 and s2
+        centroid_before = session.registry.get_voice("Voz 1").centroid.copy()  # type: ignore[union-attr]
+        rename_event = session.enroll_voice_sync("Voz 1", "Ana")
+        assert rename_event.voice_id == "Voz 1"
+        assert rename_event.previous_name == "Voz 1"
+        assert rename_event.new_name == "Ana"
+        assert rename_event.updated_segment_sequences == (0, 2)
+        assert rename_event.updated_count == 2
+        assert len(renamed) == 1
+
+        history = session.segments
+        assert history[0].speaker_name == "Ana" and history[0].is_enrolled is True
+        assert history[0].voice_id == "Voz 1"
+        assert history[1].speaker_name == "Voz 2" and history[1].is_enrolled is False
+        assert history[2].speaker_name == "Ana" and history[2].is_enrolled is True
+        assert history[3].voice_id is None and history[3].speaker_name == "Desconhecido"
+        assert np.allclose(
+            session.registry.get_voice("Voz 1").centroid,  # type: ignore[union-attr]
+            centroid_before,
+        )
+
+        # Future segment from speaker 1 automatically uses "Ana"
+        s5 = session.process_segment_sync(_make_segment(5, 9.0, 11.0, "Perfeito", speaker_code=1))
+        assert s5.voice_id == "Voz 1"
+        assert s5.speaker_name == "Ana"
+        assert s5.is_enrolled is True
+
+        # Second rename: "Ana" -> "Ana Silva" updates all 3 segments retroactively
+        rename_event_2 = session.enroll_voice_sync("Voz 1", "Ana Silva")
+        assert rename_event_2.previous_name == "Ana"
+        assert rename_event_2.new_name == "Ana Silva"
+        assert rename_event_2.updated_segment_sequences == (0, 2, 5)
+        assert rename_event_2.updated_count == 3
+        for idx in (0, 2, 5):
+            assert session.segments[idx].speaker_name == "Ana Silva"
+            assert session.segments[idx].voice_id == "Voz 1"
+
+
+class TestAsyncStreamAndCancellation:
+    def test_async_process_stream_with_async_callbacks_and_enroll(self) -> None:
+        mapping = {
+            1: np.array([1.0, 0.0], dtype=np.float32),
+            2: np.array([0.0, 1.0], dtype=np.float32),
+        }
+        seen_segments: list[int] = []
+        seen_voices: list[str] = []
+        seen_renames: list[str] = []
+
+        async def on_seg(seg: DiarizedSegment) -> None:
+            seen_segments.append(seg.sequence)
+
+        async def on_voice(ev: VoiceDetectedEvent) -> None:
+            seen_voices.append(ev.voice_id)
+
+        async def on_rename(ev: VoiceRenamedEvent) -> None:
+            seen_renames.append(ev.new_name)
+
+        async def source_stream() -> AsyncIterator[TranscribedSegment]:
+            yield _make_segment(0, 0.0, 1.5, "Primeira fala", speaker_code=1)
+            yield _make_segment(1, 1.5, 3.0, "Segunda fala", speaker_code=2)
+
+        async def scenario() -> None:
+            session = SpeakerDiarizationSession(
+                diarizer=_make_diarizer(mapping),
+                on_segment=on_seg,
+                on_voice_detected=on_voice,
+                on_voice_renamed=on_rename,
+            )
+            results = [seg async for seg in session.process_stream(source_stream())]
+            assert [r.voice_id for r in results] == ["Voz 1", "Voz 2"]
+
+            ev = await session.enroll_voice("Voz 2", "Bruno")
+            assert ev.updated_segment_sequences == (1,)
+            assert session.segments[1].speaker_name == "Bruno"
+
+        asyncio.run(scenario())
+        assert seen_segments == [0, 1]
+        assert seen_voices == ["Voz 1", "Voz 2"]
+        assert seen_renames == ["Bruno"]
+
+    def test_async_stream_propagates_cancellation_cleanly(self) -> None:
+        mapping = {1: np.array([1.0, 0.0], dtype=np.float32)}
+        session = SpeakerDiarizationSession(diarizer=_make_diarizer(mapping))
+
+        async def slow_stream() -> AsyncIterator[TranscribedSegment]:
+            yield _make_segment(0, 0.0, 1.0, "Início", speaker_code=1)
+            await asyncio.sleep(10.0)
+            yield _make_segment(1, 1.0, 2.0, "Nunca chega", speaker_code=1)
+
+        async def scenario() -> list[DiarizedSegment]:
+            collected: list[DiarizedSegment] = []
+
+            async def consumer() -> None:
+                async for seg in session.process_stream(slow_stream()):
+                    collected.append(seg)
+
+            task = asyncio.create_task(consumer())
+            while not collected:
+                await asyncio.sleep(0.01)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            return collected
+
+        collected = asyncio.run(scenario())
+        assert len(collected) == 1
+        assert collected[0].sequence == 0
+
+    def test_async_callback_reentrant_enroll_does_not_deadlock(self) -> None:
+        mapping = {1: np.array([1.0, 0.0], dtype=np.float32)}
+        order: list[str] = []
+        session_holder: list[SpeakerDiarizationSession] = []
+
+        async def on_status(ev: DiarizationStatusEvent) -> None:
+            order.append(f"status:{ev.status}")
+
+        async def on_voice(ev: VoiceDetectedEvent) -> None:
+            order.append(f"voice_detected:{ev.voice_id}")
+            await session_holder[0].enroll_voice(ev.voice_id, "Ana")
+
+        async def on_rename(ev: VoiceRenamedEvent) -> None:
+            order.append(f"voice_renamed:{ev.new_name}:{ev.updated_count}")
+
+        async def on_seg(seg: DiarizedSegment) -> None:
+            order.append(f"segment:{seg.sequence}")
+
+        async def scenario() -> None:
+            session = SpeakerDiarizationSession(
+                diarizer=_make_diarizer(mapping),
+                on_status=on_status,
+                on_voice_detected=on_voice,
+                on_voice_renamed=on_rename,
+                on_segment=on_seg,
+            )
+            session_holder.append(session)
+
+            await asyncio.wait_for(
+                session.process_segment(_make_segment(0, 0.0, 2.0, "Olá", speaker_code=1)),
+                timeout=2.0,
+            )
+            voice = session.registry.get_voice("Voz 1")
+            assert voice is not None
+            assert voice.speaker_name == "Ana"
+            assert session.segments[0].speaker_name == "Ana"
+            assert session.segments[0].is_enrolled is True
+
+        asyncio.run(scenario())
+        assert order == [
+            "status:ready",
+            "voice_detected:Voz 1",
+            "voice_renamed:Ana:1",
+            "segment:0",
+        ]
