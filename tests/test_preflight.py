@@ -7,14 +7,14 @@ from pathlib import Path
 
 import pytest
 
-from record_meet.config import Settings
-from record_meet.preflight import (
+from config import Settings
+from preflight import (
     CudaProbeResult,
     PreflightStatus,
     probe_cuda_runtime,
     run_preflight,
 )
-from record_meet.runtime import (
+from runtime import (
     bootstrap_cuda_libraries,
     discover_nvidia_lib_dirs,
     verify_cuda_libraries,

@@ -7,8 +7,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 
-from record_meet.config import Settings
-from record_meet.runtime import verify_cuda_libraries
+from config import Settings
+from runtime import verify_cuda_libraries
 
 
 class PreflightStatus(StrEnum):

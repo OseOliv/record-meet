@@ -7,9 +7,9 @@ import sys
 from collections.abc import Callable, Sequence
 from typing import TextIO
 
-from record_meet.config import Settings
-from record_meet.preflight import PreflightReport, PreflightStatus, run_preflight
-from record_meet.runtime import bootstrap_cuda_libraries
+from config import Settings
+from preflight import PreflightReport, PreflightStatus, run_preflight
+from runtime import bootstrap_cuda_libraries
 
 
 def build_parser() -> argparse.ArgumentParser:

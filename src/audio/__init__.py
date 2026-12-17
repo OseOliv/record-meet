@@ -1,7 +1,7 @@
 """Audio capture module (PipeWire / pw-record)."""
 
-from record_meet.audio.capture import PipeWireAudioCapture
-from record_meet.audio.models import (
+from audio.capture import PipeWireAudioCapture
+from audio.models import (
     AudioCaptureConfig,
     AudioChunk,
     AudioSinkInfo,
@@ -9,7 +9,7 @@ from record_meet.audio.models import (
     PipeWireError,
     PipeWireUnavailableError,
 )
-from record_meet.audio.pipewire import (
+from audio.pipewire import (
     DefaultSinkMonitor,
     build_pw_record_command,
     extract_default_sink_name_from_metadata_events,
@@ -17,7 +17,7 @@ from record_meet.audio.pipewire import (
     parse_wpctl_inspect,
     resolve_default_sink,
 )
-from record_meet.audio.processing import (
+from audio.processing import (
     PCM_S16_SAMPLE_WIDTH,
     TARGET_SAMPLE_RATE,
     downmix_to_mono,
@@ -25,7 +25,7 @@ from record_meet.audio.processing import (
     pcm_s16le_to_mono_16k,
     resample_mono,
 )
-from record_meet.audio.wav_writer import WavStreamWriter
+from audio.wav_writer import WavStreamWriter
 
 __all__ = [
     "AudioCaptureConfig",

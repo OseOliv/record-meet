@@ -11,7 +11,7 @@ import shutil
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from record_meet.audio.models import (
+from audio.models import (
     AudioCaptureConfig,
     AudioSinkInfo,
     DefaultSinkNotFoundError,

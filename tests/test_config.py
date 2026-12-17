@@ -1,4 +1,4 @@
-"""Tests for centralized configuration (record_meet.config)."""
+"""Tests for centralized configuration (config)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from record_meet.config import Settings
+from config import Settings
 
 
 def _make_settings(**kwargs: object) -> Settings:

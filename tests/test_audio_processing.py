@@ -8,15 +8,15 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from record_meet.audio.models import AudioCaptureConfig, AudioChunk, AudioSinkInfo
-from record_meet.audio.processing import (
+from audio.models import AudioCaptureConfig, AudioChunk, AudioSinkInfo
+from audio.processing import (
     downmix_to_mono,
     pcm_s16le_to_float32,
     pcm_s16le_to_mono_16k,
     resample_mono,
 )
-from record_meet.audio.wav_writer import WavStreamWriter
-from record_meet.config import Settings
+from audio.wav_writer import WavStreamWriter
+from config import Settings
 
 
 def test_audio_sink_info_target_spec_prefers_serial() -> None:

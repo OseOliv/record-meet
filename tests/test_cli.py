@@ -1,4 +1,4 @@
-"""Tests for the Record Meet CLI (record_meet.cli)."""
+"""Tests for the Record Meet CLI (cli)."""
 
 from __future__ import annotations
 
@@ -6,9 +6,9 @@ import io
 
 import pytest
 
-from record_meet.cli import main
-from record_meet.config import Settings
-from record_meet.preflight import PreflightCheck, PreflightReport, PreflightStatus
+from cli import main
+from config import Settings
+from preflight import PreflightCheck, PreflightReport, PreflightStatus
 
 
 def _ok_report(_settings: Settings) -> PreflightReport:

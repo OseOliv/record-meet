@@ -8,14 +8,14 @@ import shutil
 from collections.abc import AsyncIterator, Awaitable, Callable
 from types import TracebackType
 
-from record_meet.audio.models import (
+from audio.models import (
     AudioCaptureConfig,
     AudioChunk,
     AudioSinkInfo,
     PipeWireError,
     PipeWireUnavailableError,
 )
-from record_meet.audio.pipewire import (
+from audio.pipewire import (
     DefaultSinkMonitor,
     SinkResolver,
     SubprocessFactory,
@@ -23,7 +23,7 @@ from record_meet.audio.pipewire import (
     resolve_default_sink,
     terminate_process,
 )
-from record_meet.audio.wav_writer import WavStreamWriter
+from audio.wav_writer import WavStreamWriter
 
 SinkSwitchCallback = Callable[[AudioSinkInfo, AudioSinkInfo], Awaitable[None] | None]
 MonitorFactory = Callable[[SinkResolver], DefaultSinkMonitor]
