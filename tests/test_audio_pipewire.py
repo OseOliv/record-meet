@@ -8,14 +8,14 @@ from typing import Any
 
 import pytest
 
-from record_meet.audio.models import (
+from audio.models import (
     AudioCaptureConfig,
     AudioSinkInfo,
     DefaultSinkNotFoundError,
     PipeWireError,
     PipeWireUnavailableError,
 )
-from record_meet.audio.pipewire import (
+from audio.pipewire import (
     DefaultSinkMonitor,
     build_pw_record_command,
     extract_default_sink_name_from_metadata_events,

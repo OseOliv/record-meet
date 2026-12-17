@@ -9,10 +9,10 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from record_meet.audio.processing import PCM_S16_SAMPLE_WIDTH, pcm_s16le_to_mono_16k
+from audio.processing import PCM_S16_SAMPLE_WIDTH, pcm_s16le_to_mono_16k
 
 if TYPE_CHECKING:
-    from record_meet.config import Settings
+    from config import Settings
 
 
 class PipeWireError(RuntimeError):

@@ -14,15 +14,15 @@ from typing import Any
 import numpy as np
 import pytest
 
-from record_meet.audio.capture import PipeWireAudioCapture
-from record_meet.audio.models import (
+from audio.capture import PipeWireAudioCapture
+from audio.models import (
     AudioCaptureConfig,
     AudioChunk,
     AudioSinkInfo,
     PipeWireError,
     PipeWireUnavailableError,
 )
-from record_meet.audio.pipewire import DefaultSinkMonitor, resolve_default_sink
+from audio.pipewire import DefaultSinkMonitor, resolve_default_sink
 
 
 class _FakePipeStream:
