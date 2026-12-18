@@ -12,7 +12,15 @@ import numpy as np
 from pydantic import SecretStr
 
 from audio.processing import TARGET_SAMPLE_RATE
-from config import DEFAULT_DIARIZATION_SIMILARITY_THRESHOLD, DeviceType
+from config import (
+    DEFAULT_DIARIZATION_INSTANT_NEW_VOICE_DURATION_S,
+    DEFAULT_DIARIZATION_INSTANT_NEW_VOICE_SIMILARITY_THRESHOLD,
+    DEFAULT_DIARIZATION_MIN_NEW_VOICE_DURATION_S,
+    DEFAULT_DIARIZATION_NEW_VOICE_CONFIRMATION_COUNT,
+    DEFAULT_DIARIZATION_SHORT_SEGMENT_SIMILARITY_THRESHOLD,
+    DEFAULT_DIARIZATION_SIMILARITY_THRESHOLD,
+    DeviceType,
+)
 from transcription.models import TranscribedSegment, format_timestamp_mmss
 
 if TYPE_CHECKING:
@@ -119,8 +127,16 @@ class DiarizationConfig:
     hf_token: SecretStr | None = None
     similarity_threshold: float = DEFAULT_DIARIZATION_SIMILARITY_THRESHOLD
     min_embedding_duration_s: float = 0.4
-    min_new_voice_duration_s: float = 1.5
-    short_segment_similarity_threshold: float = 0.35
+    min_new_voice_duration_s: float = DEFAULT_DIARIZATION_MIN_NEW_VOICE_DURATION_S
+    short_segment_similarity_threshold: float = (
+        DEFAULT_DIARIZATION_SHORT_SEGMENT_SIMILARITY_THRESHOLD
+    )
+    new_voice_confirmation_count: int = DEFAULT_DIARIZATION_NEW_VOICE_CONFIRMATION_COUNT
+    instant_new_voice_similarity_threshold: float = (
+        DEFAULT_DIARIZATION_INSTANT_NEW_VOICE_SIMILARITY_THRESHOLD
+    )
+    instant_new_voice_duration_s: float = DEFAULT_DIARIZATION_INSTANT_NEW_VOICE_DURATION_S
+    use_vad_for_embeddings: bool = True
     sample_rate: int = TARGET_SAMPLE_RATE
     voice_label_prefix: str = "Voz"
     unknown_speaker_label: str = "Desconhecido"
@@ -183,6 +199,38 @@ class DiarizationConfig:
                 f"got {self.short_segment_similarity_threshold}"
             )
 
+        _require_int(
+            self.new_voice_confirmation_count,
+            "new_voice_confirmation_count",
+            minimum=1,
+        )
+
+        _require_finite(
+            self.instant_new_voice_similarity_threshold,
+            "instant_new_voice_similarity_threshold",
+        )
+        if not (0.0 <= self.instant_new_voice_similarity_threshold <= 1.0):
+            raise ValueError(
+                "instant_new_voice_similarity_threshold must be between 0.0 and 1.0, "
+                f"got {self.instant_new_voice_similarity_threshold}"
+            )
+
+        _require_finite(
+            self.instant_new_voice_duration_s,
+            "instant_new_voice_duration_s",
+        )
+        if self.instant_new_voice_duration_s < 0.0:
+            raise ValueError(
+                "instant_new_voice_duration_s must be >= 0.0, "
+                f"got {self.instant_new_voice_duration_s}"
+            )
+
+        if not isinstance(self.use_vad_for_embeddings, bool):
+            raise ValueError(
+                "use_vad_for_embeddings must be a bool, "
+                f"got {type(self.use_vad_for_embeddings).__name__}"
+            )
+
         _require_int(self.sample_rate, "sample_rate", minimum=1)
 
         if self.cache_dir is not None and not isinstance(self.cache_dir, Path):
@@ -209,9 +257,45 @@ class DiarizationConfig:
             "embedding_model": settings.diarization_embedding_model,
             "hf_token": settings.hf_token,
             "similarity_threshold": settings.diarization_similarity_threshold,
+            "min_new_voice_duration_s": settings.diarization_min_new_voice_duration_s,
+            "short_segment_similarity_threshold": (
+                settings.diarization_short_segment_similarity_threshold
+            ),
+            "new_voice_confirmation_count": settings.diarization_new_voice_confirmation_count,
+            "instant_new_voice_similarity_threshold": (
+                settings.diarization_instant_new_voice_similarity_threshold
+            ),
+            "instant_new_voice_duration_s": settings.diarization_instant_new_voice_duration_s,
         }
         params.update(overrides)
         return cls(**params)
+
+
+@dataclass(frozen=True)
+class ExtractedEmbedding:
+    """Extracted speaker embedding along with active speech duration metadata."""
+
+    embedding: np.ndarray
+    raw_duration_s: float
+    active_duration_s: float
+    speech_source: Literal["vad", "rms"] = "vad"
+
+    def __post_init__(self) -> None:
+        unit = _normalize_unit_vector(self.embedding, "ExtractedEmbedding embedding")
+        object.__setattr__(self, "embedding", unit)
+
+        _require_finite(self.raw_duration_s, "raw_duration_s")
+        if self.raw_duration_s < 0.0:
+            raise ValueError(f"raw_duration_s must be >= 0.0, got {self.raw_duration_s}")
+
+        _require_finite(self.active_duration_s, "active_duration_s")
+        if self.active_duration_s < 0.0:
+            raise ValueError(f"active_duration_s must be >= 0.0, got {self.active_duration_s}")
+
+        if self.speech_source not in ("vad", "rms"):
+            raise ValueError(
+                f"speech_source must be 'vad' or 'rms', got {self.speech_source!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -323,6 +407,7 @@ class VoiceMatchResult:
     is_enrolled: bool
     sample_count: int
     centroid_updated: bool = True
+    decision: str = "matched"
 
     def __post_init__(self) -> None:
         normalized_id = _require_non_empty_str(self.voice_id, "voice_id")
@@ -341,6 +426,10 @@ class VoiceMatchResult:
                 )
 
         _require_int(self.sample_count, "sample_count", minimum=1)
+
+        normalized_decision = _require_non_empty_str(self.decision, "decision")
+        if normalized_decision != self.decision:
+            object.__setattr__(self, "decision", normalized_decision)
 
 
 @dataclass(frozen=True)
@@ -530,6 +619,8 @@ class VoiceRenamedEvent:
     previous_name: str
     new_name: str
     updated_segment_sequences: tuple[int, ...] = ()
+    merged_from_voice_id: str | None = None
+    merged_into_voice_id: str | None = None
 
     def __post_init__(self) -> None:
         normalized_id = _require_non_empty_str(self.voice_id, "voice_id")
@@ -550,14 +641,36 @@ class VoiceRenamedEvent:
         if seqs is not self.updated_segment_sequences:
             object.__setattr__(self, "updated_segment_sequences", seqs)
 
+        if (self.merged_from_voice_id is None) != (self.merged_into_voice_id is None):
+            raise ValueError(
+                "merged_from_voice_id and merged_into_voice_id must both be set or both be None"
+            )
+        if self.merged_from_voice_id is not None:
+            normalized_from = _require_non_empty_str(
+                self.merged_from_voice_id, "merged_from_voice_id"
+            )
+            if normalized_from != self.merged_from_voice_id:
+                object.__setattr__(self, "merged_from_voice_id", normalized_from)
+        if self.merged_into_voice_id is not None:
+            normalized_into = _require_non_empty_str(
+                self.merged_into_voice_id, "merged_into_voice_id"
+            )
+            if normalized_into != self.merged_into_voice_id:
+                object.__setattr__(self, "merged_into_voice_id", normalized_into)
+
     @property
     def updated_count(self) -> int:
         """Number of historical segments retroactively updated by this rename."""
         return len(self.updated_segment_sequences)
 
+    @property
+    def is_merged(self) -> bool:
+        """Return True when renaming merged a duplicate voice into an existing one."""
+        return bool(self.merged_from_voice_id and self.merged_into_voice_id)
+
     def to_event_dict(self) -> dict[str, Any]:
         """Serialize this rename event for WebSocket streaming."""
-        return {
+        payload: dict[str, Any] = {
             "type": "voice_renamed",
             "voice_id": self.voice_id,
             "previous_name": self.previous_name,
@@ -565,6 +678,11 @@ class VoiceRenamedEvent:
             "updated_segment_sequences": list(self.updated_segment_sequences),
             "updated_count": self.updated_count,
         }
+        if self.is_merged:
+            payload["merged"] = True
+            payload["merged_from_voice_id"] = self.merged_from_voice_id
+            payload["merged_into_voice_id"] = self.merged_into_voice_id
+        return payload
 
 
 @dataclass(frozen=True)

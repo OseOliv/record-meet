@@ -854,6 +854,21 @@ function reRenderVoicesForScope(scope) {
   }
 }
 
+function clearVoiceUiState(meetingId, voiceIds) {
+  for (const rawId of voiceIds) {
+    if (!rawId) {
+      continue;
+    }
+    for (const scope of ["live", "detail"]) {
+      const key = makeVoiceKey(scope, meetingId, rawId);
+      editingVoiceKeys.delete(key);
+      voiceDrafts.delete(key);
+      voiceErrors.delete(key);
+      savingVoiceKeys.delete(key);
+    }
+  }
+}
+
 async function handleVoiceSave({ scope, meetingId, voiceId, rawName }) {
   const voiceKey = makeVoiceKey(scope, meetingId, voiceId);
   const trimmed = String(rawName || "").trim();
@@ -876,16 +891,26 @@ async function handleVoiceSave({ scope, meetingId, voiceId, rawName }) {
 
   try {
     const result = await enrollVoice(meetingId, voiceId, trimmed);
+    const resolvedMeetingId = result.meeting_id ?? meetingId;
     const resolvedName = result.speaker_name || result.display_name || trimmed;
+    const isMerged = Boolean(result.merged && result.merged_from_voice_id);
+    const targetVoiceId =
+      (isMerged ? result.merged_into_voice_id : null) || result.voice_id || voiceId;
 
-    editingVoiceKeys.delete(voiceKey);
-    voiceDrafts.delete(voiceKey);
-    voiceErrors.delete(voiceKey);
+    clearVoiceUiState(resolvedMeetingId, [
+      voiceId,
+      result.voice_id,
+      result.merged_from_voice_id,
+      result.merged_into_voice_id,
+    ]);
 
     state = applyVoiceRename(state, {
-      meetingId: result.meeting_id ?? meetingId,
-      voiceId: result.voice_id || voiceId,
+      meetingId: resolvedMeetingId,
+      voiceId: targetVoiceId,
       newName: resolvedName,
+      mergedFromVoiceId: isMerged ? result.merged_from_voice_id : null,
+      mergedIntoVoiceId: isMerged ? targetVoiceId : null,
+      targetVoice: isMerged ? result.target_voice || null : null,
     });
 
     renderLiveTranscript();
@@ -893,10 +918,11 @@ async function handleVoiceSave({ scope, meetingId, voiceId, rawName }) {
     renderMeetingDetail();
 
     const updatedCount = Number(result.updated_segments) || 0;
+    const suffix = updatedCount > 0 ? ` (${updatedCount} falas atualizadas)` : "";
     notify(
-      `${voiceId} identificada como ${resolvedName}${
-        updatedCount > 0 ? ` (${updatedCount} falas atualizadas)` : ""
-      }.`,
+      isMerged
+        ? `${result.merged_from_voice_id} mesclada com ${resolvedName}${suffix}.`
+        : `${voiceId} identificada como ${resolvedName}${suffix}.`,
       { level: "success", autoHideMs: 4000 },
     );
   } catch (error) {
@@ -1224,7 +1250,7 @@ async function hydrateLiveMeetingFromApi(meetingId) {
     state.liveMeetingWavPath = detail.wav_path ?? state.liveMeetingWavPath;
     state.liveSegments = mergeSegments(state.liveSegments, detail.segments || []);
 
-    let voices = state.liveVoices;
+    let voices = [];
     for (const voice of detail.voices || []) {
       voices = upsertVoice(voices, voice);
     }
@@ -1512,17 +1538,22 @@ function handleWsVoiceRenamedEvent(event) {
     return;
   }
 
-  const liveKey = makeVoiceKey("live", event.meeting_id, event.voice_id);
-  const detailKey = makeVoiceKey("detail", event.meeting_id, event.voice_id);
-  editingVoiceKeys.delete(liveKey);
-  editingVoiceKeys.delete(detailKey);
-  voiceDrafts.delete(liveKey);
-  voiceDrafts.delete(detailKey);
+  const isMerged = Boolean(event.merged && event.merged_from_voice_id);
+  const targetVoiceId = (isMerged ? event.merged_into_voice_id : null) || event.voice_id;
+
+  clearVoiceUiState(event.meeting_id, [
+    event.voice_id,
+    event.merged_from_voice_id,
+    event.merged_into_voice_id,
+  ]);
 
   state = applyVoiceRename(state, {
     meetingId: event.meeting_id,
-    voiceId: event.voice_id,
+    voiceId: targetVoiceId,
     newName,
+    mergedFromVoiceId: isMerged ? event.merged_from_voice_id : null,
+    mergedIntoVoiceId: isMerged ? targetVoiceId : null,
+    targetVoice: isMerged ? event.target_voice || null : null,
   });
 
   renderLiveTranscript();

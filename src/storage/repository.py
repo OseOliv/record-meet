@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from datetime import UTC, datetime
 
+import numpy as np
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, selectinload
@@ -16,6 +17,7 @@ from storage.models import (
     MeetingRecord,
     SegmentRecord,
     VoiceRecord,
+    VoiceRenameResult,
 )
 from storage.schema import MeetingORM, SegmentORM, VoiceORM
 
@@ -50,6 +52,36 @@ def _ensure_utc_datetime(value: datetime | None) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=UTC)
     return value
+
+
+def _combine_centroids(
+    target_centroid: list[float] | tuple[float, ...] | None,
+    target_weight: float,
+    source_centroid: list[float] | tuple[float, ...] | None,
+    source_weight: float,
+) -> list[float] | None:
+    """Combine two optional centroids via weighted L2-normalized sum."""
+    if target_centroid is None and source_centroid is None:
+        return None
+    if target_centroid is None:
+        return [float(v) for v in source_centroid]  # type: ignore[union-attr]
+    if source_centroid is None:
+        return [float(v) for v in target_centroid]
+
+    target_arr = np.asarray(target_centroid, dtype=np.float64)
+    source_arr = np.asarray(source_centroid, dtype=np.float64)
+    if target_arr.ndim != 1 or source_arr.ndim != 1 or target_arr.shape != source_arr.shape:
+        return [float(v) for v in target_centroid]
+
+    t_w = max(float(target_weight), 1e-6)
+    s_w = max(float(source_weight), 1e-6)
+    combined = (target_arr * t_w) + (source_arr * s_w)
+    norm = float(np.linalg.norm(combined))
+    if math.isfinite(norm) and norm > 0.0:
+        unit = (combined / norm).astype(np.float32)
+        return [float(v) for v in unit.tolist()]
+    dominant = source_centroid if s_w > t_w else target_centroid
+    return [float(v) for v in dominant]
 
 
 def _default_meeting_title(meeting_date: datetime) -> str:
@@ -344,28 +376,150 @@ class MeetingRepository:
             row = session.execute(upsert_stmt).scalar_one()
             return _voice_to_record(row)
 
-    def rename_voice(self, meeting_id: int, voice_id: str, new_name: str) -> int:
-        """Atomically rename a voice and retroactively update matching meeting segments."""
+    def rename_or_merge_voice(
+        self,
+        meeting_id: int,
+        voice_id: str,
+        new_name: str,
+        *,
+        merged_profile: VoiceProfile | None = None,
+    ) -> VoiceRenameResult:
+        """Atomically rename a voice or merge it into an existing voice with the same name."""
         _validate_positive_id(meeting_id, "meeting_id")
         cleaned_voice_id = _validate_non_empty_str(voice_id, "voice_id")
         cleaned_name = _validate_non_empty_str(new_name, "new_name")
+        if merged_profile is not None and not isinstance(merged_profile, VoiceProfile):
+            raise TypeError(
+                "merged_profile must be a VoiceProfile or None, "
+                f"got {type(merged_profile).__name__}"
+            )
+
+        target_key = cleaned_name.casefold()
 
         with self._db.session_scope() as session:
             self._ensure_meeting_exists(session, meeting_id)
 
-            insert_stmt = pg_insert(VoiceORM).values(
-                meeting_id=meeting_id,
-                voice_id=cleaned_voice_id,
-                display_name=cleaned_name,
-                centroid=None,
-                sample_count=1,
-                total_speech_s=0.0,
+            rows = list(
+                session.scalars(
+                    select(VoiceORM).where(VoiceORM.meeting_id == meeting_id).order_by(VoiceORM.id)
+                ).all()
             )
-            upsert_stmt = insert_stmt.on_conflict_do_update(
-                index_elements=["meeting_id", "voice_id"],
-                set_={"display_name": insert_stmt.excluded.display_name},
+            source_row = next((row for row in rows if row.voice_id == cleaned_voice_id), None)
+            previous_name = (
+                (source_row.display_name or source_row.voice_id)
+                if source_row is not None
+                else cleaned_voice_id
             )
-            session.execute(upsert_stmt)
+            target_row = next(
+                (
+                    row
+                    for row in rows
+                    if row.voice_id != cleaned_voice_id
+                    and (row.display_name or row.voice_id).strip().casefold() == target_key
+                ),
+                None,
+            )
+
+            if target_row is not None:
+                target_name = target_row.display_name or cleaned_name
+                update_source_segments = (
+                    update(SegmentORM)
+                    .where(
+                        SegmentORM.meeting_id == meeting_id,
+                        or_(
+                            SegmentORM.voice_id == cleaned_voice_id,
+                            (SegmentORM.voice_id.is_(None))
+                            & (SegmentORM.t_falante == cleaned_voice_id),
+                        ),
+                    )
+                    .values(
+                        voice_id=target_row.voice_id,
+                        t_falante=target_name,
+                    )
+                )
+                res_source = session.execute(update_source_segments)
+
+                update_target_segments = (
+                    update(SegmentORM)
+                    .where(
+                        SegmentORM.meeting_id == meeting_id,
+                        or_(
+                            SegmentORM.voice_id == target_row.voice_id,
+                            (SegmentORM.voice_id.is_(None))
+                            & (SegmentORM.t_falante == target_row.voice_id),
+                        ),
+                        (SegmentORM.t_falante != target_name) | SegmentORM.voice_id.is_(None),
+                    )
+                    .values(
+                        t_falante=target_name,
+                        voice_id=func.coalesce(SegmentORM.voice_id, target_row.voice_id),
+                    )
+                )
+                res_target = session.execute(update_target_segments)
+                updated_segments = int(res_source.rowcount or 0) + int(res_target.rowcount or 0)
+
+                target_row.display_name = target_name
+                if merged_profile is not None:
+                    target_row.centroid = [float(v) for v in merged_profile.centroid.tolist()]
+                    target_row.sample_count = merged_profile.sample_count
+                    target_row.total_speech_s = float(merged_profile.total_speech_s)
+                elif source_row is not None:
+                    t_weight = (
+                        float(target_row.total_speech_s)
+                        if target_row.total_speech_s > 0.0
+                        else float(max(target_row.sample_count, 1))
+                    )
+                    s_weight = (
+                        float(source_row.total_speech_s)
+                        if source_row.total_speech_s > 0.0
+                        else float(max(source_row.sample_count, 1))
+                    )
+                    target_row.centroid = _combine_centroids(
+                        target_row.centroid,
+                        t_weight,
+                        source_row.centroid,
+                        s_weight,
+                    )
+                    target_row.sample_count = target_row.sample_count + source_row.sample_count
+                    target_row.total_speech_s = float(target_row.total_speech_s) + float(
+                        source_row.total_speech_s
+                    )
+
+                if source_row is not None:
+                    session.delete(source_row)
+                session.flush()
+
+                return VoiceRenameResult(
+                    meeting_id=meeting_id,
+                    voice=_voice_to_record(target_row),
+                    previous_name=previous_name,
+                    updated_segments=updated_segments,
+                    merged=True,
+                    merged_from_voice_id=cleaned_voice_id,
+                    merged_into_voice_id=target_row.voice_id,
+                )
+
+            if source_row is not None:
+                source_row.display_name = cleaned_name
+                session.flush()
+                voice_row = source_row
+            else:
+                insert_stmt = pg_insert(VoiceORM).values(
+                    meeting_id=meeting_id,
+                    voice_id=cleaned_voice_id,
+                    display_name=cleaned_name,
+                    centroid=None,
+                    sample_count=1,
+                    total_speech_s=0.0,
+                )
+                upsert_stmt = insert_stmt.on_conflict_do_update(
+                    index_elements=["meeting_id", "voice_id"],
+                    set_={"display_name": insert_stmt.excluded.display_name},
+                ).returning(VoiceORM)
+                voice_row = session.execute(
+                    upsert_stmt,
+                    execution_options={"populate_existing": True},
+                ).scalar_one()
 
             update_stmt = (
                 update(SegmentORM)
@@ -383,7 +537,17 @@ class MeetingRepository:
                 )
             )
             result = session.execute(update_stmt)
-            return int(result.rowcount or 0)
+            return VoiceRenameResult(
+                meeting_id=meeting_id,
+                voice=_voice_to_record(voice_row),
+                previous_name=previous_name,
+                updated_segments=int(result.rowcount or 0),
+                merged=False,
+            )
+
+    def rename_voice(self, meeting_id: int, voice_id: str, new_name: str) -> int:
+        """Atomically rename a voice and retroactively update matching meeting segments."""
+        return self.rename_or_merge_voice(meeting_id, voice_id, new_name).updated_segments
 
     def list_voices(self, meeting_id: int) -> list[VoiceRecord]:
         """Return all persisted voices for a meeting ordered by creation."""

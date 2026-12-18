@@ -455,6 +455,37 @@ class VoiceRecord:
 
 
 @dataclass(frozen=True)
+class VoiceRenameResult:
+    """Outcome of renaming or automatically merging a persisted speaker voice."""
+
+    meeting_id: int
+    voice: VoiceRecord
+    previous_name: str
+    updated_segments: int
+    merged: bool = False
+    merged_from_voice_id: str | None = None
+    merged_into_voice_id: str | None = None
+
+    def __post_init__(self) -> None:
+        _require_int(self.meeting_id, "meeting_id", minimum=1)
+        if not isinstance(self.voice, VoiceRecord):
+            raise ValueError(f"voice must be a VoiceRecord, got {type(self.voice).__name__}")
+        normalized_prev = _require_non_empty_str(self.previous_name, "previous_name")
+        if normalized_prev != self.previous_name:
+            object.__setattr__(self, "previous_name", normalized_prev)
+        _require_int(self.updated_segments, "updated_segments", minimum=0)
+        if self.merged:
+            normalized_from = _require_non_empty_str(
+                self.merged_from_voice_id or "", "merged_from_voice_id"
+            )
+            normalized_into = _require_non_empty_str(
+                self.merged_into_voice_id or "", "merged_into_voice_id"
+            )
+            object.__setattr__(self, "merged_from_voice_id", normalized_from)
+            object.__setattr__(self, "merged_into_voice_id", normalized_into)
+
+
+@dataclass(frozen=True)
 class MeetingRecord:
     """Immutable domain DTO representing a persisted meeting with optional segments and voices."""
 

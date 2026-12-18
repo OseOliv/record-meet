@@ -16,6 +16,11 @@ DEVICE_DEFAULTS: dict[DeviceType, tuple[str, str]] = {
 }
 
 DEFAULT_DIARIZATION_SIMILARITY_THRESHOLD: float = 0.55
+DEFAULT_DIARIZATION_MIN_NEW_VOICE_DURATION_S: float = 1.5
+DEFAULT_DIARIZATION_SHORT_SEGMENT_SIMILARITY_THRESHOLD: float = 0.35
+DEFAULT_DIARIZATION_NEW_VOICE_CONFIRMATION_COUNT: int = 2
+DEFAULT_DIARIZATION_INSTANT_NEW_VOICE_SIMILARITY_THRESHOLD: float = 0.25
+DEFAULT_DIARIZATION_INSTANT_NEW_VOICE_DURATION_S: float = 3.0
 
 
 class Settings(BaseSettings):
@@ -45,6 +50,33 @@ class Settings(BaseSettings):
         default=DEFAULT_DIARIZATION_SIMILARITY_THRESHOLD,
         ge=0.0,
         le=1.0,
+        allow_inf_nan=False,
+    )
+    diarization_min_new_voice_duration_s: float = Field(
+        default=DEFAULT_DIARIZATION_MIN_NEW_VOICE_DURATION_S,
+        ge=0.0,
+        allow_inf_nan=False,
+    )
+    diarization_short_segment_similarity_threshold: float = Field(
+        default=DEFAULT_DIARIZATION_SHORT_SEGMENT_SIMILARITY_THRESHOLD,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+    )
+    diarization_new_voice_confirmation_count: int = Field(
+        default=DEFAULT_DIARIZATION_NEW_VOICE_CONFIRMATION_COUNT,
+        ge=1,
+    )
+    diarization_instant_new_voice_similarity_threshold: float = Field(
+        default=DEFAULT_DIARIZATION_INSTANT_NEW_VOICE_SIMILARITY_THRESHOLD,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+    )
+    diarization_instant_new_voice_duration_s: float = Field(
+        default=DEFAULT_DIARIZATION_INSTANT_NEW_VOICE_DURATION_S,
+        ge=0.0,
+        allow_inf_nan=False,
     )
 
     @field_validator("device", mode="before")
@@ -153,6 +185,21 @@ class Settings(BaseSettings):
             "whisper_language": self.whisper_language,
             "diarization_model": self.diarization_model,
             "diarization_similarity_threshold": f"{self.diarization_similarity_threshold:.2f}",
+            "diarization_min_new_voice_duration_s": (
+                f"{self.diarization_min_new_voice_duration_s:.2f}"
+            ),
+            "diarization_short_segment_similarity_threshold": (
+                f"{self.diarization_short_segment_similarity_threshold:.2f}"
+            ),
+            "diarization_new_voice_confirmation_count": str(
+                self.diarization_new_voice_confirmation_count
+            ),
+            "diarization_instant_new_voice_similarity_threshold": (
+                f"{self.diarization_instant_new_voice_similarity_threshold:.2f}"
+            ),
+            "diarization_instant_new_voice_duration_s": (
+                f"{self.diarization_instant_new_voice_duration_s:.2f}"
+            ),
             "host": self.host,
             "port": str(self.port),
             "data_dir": str(self.data_dir),

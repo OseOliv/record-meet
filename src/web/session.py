@@ -1097,6 +1097,15 @@ class RecordingSessionManager:
             )
 
     @staticmethod
+    def _resolve_voice_id(diarization: Any, voice_id: str | None) -> str | None:
+        if diarization is None or not voice_id:
+            return voice_id
+        resolver = getattr(diarization, "resolve_voice_id", None)
+        if callable(resolver):
+            return resolver(voice_id)
+        return voice_id
+
+    @staticmethod
     def _find_voice_profile(diarization: Any, voice_id: str | None) -> VoiceProfile | None:
         if diarization is None or not voice_id:
             return None
@@ -1115,11 +1124,20 @@ class RecordingSessionManager:
         repo = self.require_repository()
 
         async with self._enrollment_lock:
-            profile = self._find_voice_profile(diarization, diarized.voice_id)
-            if profile is not None:
-                # Re-sync speaker metadata in case a concurrent enroll_voice updated it.
+            resolved_voice_id = self._resolve_voice_id(diarization, diarized.voice_id)
+            if resolved_voice_id != diarized.voice_id:
                 diarized = replace(
                     diarized,
+                    voice_id=resolved_voice_id,
+                    is_new_voice=False,
+                )
+
+            profile = self._find_voice_profile(diarization, diarized.voice_id)
+            if profile is not None:
+                # Re-sync speaker metadata in case a concurrent enroll_voice renamed or merged it.
+                diarized = replace(
+                    diarized,
+                    voice_id=profile.voice_id,
                     speaker_name=profile.speaker_name,
                     is_enrolled=profile.is_enrolled,
                 )
@@ -1177,26 +1195,30 @@ class RecordingSessionManager:
         diarization: Any,
         event: VoiceDetectedEvent,
     ) -> None:
-        if self._repository is not None and self._database_available:
-            profile = self._find_voice_profile(diarization, event.voice_id)
-            if profile is not None:
-                async with self._enrollment_lock:
-                    try:
-                        await asyncio.to_thread(
-                            self._repository.upsert_voice,
-                            meeting_id,
-                            profile,
-                        )
-                    except Exception as exc:
-                        logger.warning(
-                            "Failed to upsert newly detected voice '%s': %s",
-                            event.voice_id,
-                            sanitize_web_error(str(exc), self._settings),
-                        )
+        was_merged = False
+        async with self._enrollment_lock:
+            resolved_voice_id = self._resolve_voice_id(diarization, event.voice_id)
+            if resolved_voice_id != event.voice_id:
+                was_merged = True
+            profile = self._find_voice_profile(diarization, resolved_voice_id)
+            if self._repository is not None and self._database_available and profile is not None:
+                try:
+                    await asyncio.to_thread(
+                        self._repository.upsert_voice,
+                        meeting_id,
+                        profile,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to upsert newly detected voice '%s': %s",
+                        profile.voice_id,
+                        sanitize_web_error(str(exc), self._settings),
+                    )
 
-        await self._ws_manager.broadcast(
-            build_voice_detected_event(event, meeting_id=meeting_id)
-        )
+        if not was_merged:
+            await self._ws_manager.broadcast(
+                build_voice_detected_event(event, meeting_id=meeting_id)
+            )
 
     async def _handle_diarization_status(self, event: DiarizationStatusEvent) -> None:
         self._diarization_status = event.status
@@ -1301,54 +1323,119 @@ class RecordingSessionManager:
                 and active_diarization is not None
             )
 
+            in_memory_event = None
+            merged_profile: VoiceProfile | None = None
+            previous_name: str | None = None
             if is_active_meeting and active_diarization is not None:
                 try:
-                    event = await active_diarization.enroll_voice(
+                    in_memory_event = await active_diarization.enroll_voice(
                         cleaned_voice_id,
                         cleaned_name,
                     )
-                    previous_name = event.previous_name
+                    previous_name = in_memory_event.previous_name
+                    if getattr(in_memory_event, "is_merged", False):
+                        merged_profile = self._find_voice_profile(
+                            active_diarization,
+                            in_memory_event.voice_id,
+                        )
                 except VoiceNotFoundError:
-                    previous_name = await self._lookup_persisted_voice_name(
-                        repo,
-                        meeting_id,
-                        cleaned_voice_id,
-                    )
-            else:
+                    previous_name = None
+
+            if previous_name is None:
                 previous_name = await self._lookup_persisted_voice_name(
                     repo,
                     meeting_id,
                     cleaned_voice_id,
                 )
 
-            try:
-                updated_segments = await asyncio.to_thread(
-                    repo.rename_voice,
-                    meeting_id,
-                    cleaned_voice_id,
-                    cleaned_name,
+            rename_or_merge = getattr(repo, "rename_or_merge_voice", None)
+            if callable(rename_or_merge):
+                try:
+                    rename_result = await asyncio.to_thread(
+                        rename_or_merge,
+                        meeting_id,
+                        cleaned_voice_id,
+                        cleaned_name,
+                        merged_profile=merged_profile,
+                    )
+                except MeetingNotFoundError as exc:
+                    raise ResourceNotFoundError(str(exc)) from exc
+
+                effective_voice_id = rename_result.voice.voice_id
+                effective_name = rename_result.voice.speaker_name
+                resolved_previous_name = previous_name or rename_result.previous_name
+                updated_segments = rename_result.updated_segments
+                is_merged = rename_result.merged
+                merged_from = rename_result.merged_from_voice_id
+                merged_into = rename_result.merged_into_voice_id
+                target_voice_resp = (
+                    VoiceResponse.from_voice_record(rename_result.voice) if is_merged else None
                 )
-            except MeetingNotFoundError as exc:
-                raise ResourceNotFoundError(str(exc)) from exc
+            else:
+                try:
+                    updated_segments = await asyncio.to_thread(
+                        repo.rename_voice,
+                        meeting_id,
+                        cleaned_voice_id,
+                        cleaned_name,
+                    )
+                except MeetingNotFoundError as exc:
+                    raise ResourceNotFoundError(str(exc)) from exc
+
+                is_merged = bool(in_memory_event and getattr(in_memory_event, "is_merged", False))
+                effective_voice_id = (
+                    in_memory_event.voice_id
+                    if is_merged and in_memory_event is not None
+                    else cleaned_voice_id
+                )
+                effective_name = (
+                    in_memory_event.new_name
+                    if is_merged and in_memory_event is not None
+                    else cleaned_name
+                )
+                resolved_previous_name = previous_name
+                merged_from = (
+                    in_memory_event.merged_from_voice_id
+                    if is_merged and in_memory_event is not None
+                    else None
+                )
+                merged_into = (
+                    in_memory_event.merged_into_voice_id
+                    if is_merged and in_memory_event is not None
+                    else None
+                )
+                target_voice_resp = (
+                    VoiceResponse.from_voice_profile(merged_profile)
+                    if is_merged and merged_profile is not None
+                    else None
+                )
 
         await self._ws_manager.broadcast(
             build_voice_renamed_event(
                 meeting_id=meeting_id,
-                voice_id=cleaned_voice_id,
-                previous_name=previous_name,
-                new_name=cleaned_name,
+                voice_id=effective_voice_id,
+                previous_name=resolved_previous_name,
+                new_name=effective_name,
                 updated_count=updated_segments,
+                merged=is_merged,
+                merged_from_voice_id=merged_from,
+                merged_into_voice_id=merged_into,
+                target_voice=target_voice_resp,
             )
         )
 
         return VoiceEnrollmentResponse(
             meeting_id=meeting_id,
-            voice_id=cleaned_voice_id,
-            previous_name=previous_name,
-            display_name=cleaned_name,
-            speaker_name=cleaned_name,
+            voice_id=effective_voice_id,
+            previous_name=resolved_previous_name,
+            display_name=effective_name,
+            speaker_name=effective_name,
             is_enrolled=True,
             updated_segments=updated_segments,
+            merged=is_merged,
+            merged_from_voice_id=merged_from,
+            merged_into_voice_id=merged_into,
+            target_voice=target_voice_resp,
         )
 
     @staticmethod

@@ -18,6 +18,7 @@ from diarization.models import (
     GatedModelAccessError,
     MissingHFTokenError,
     VoiceDetectedEvent,
+    VoiceNotFoundError,
     VoiceRenamedEvent,
 )
 from diarization.session import SpeakerDiarizationSession
@@ -43,6 +44,27 @@ class _MinimalPipeline:
         return self
 
 
+def _energy_speech_detector(
+    audio: np.ndarray,
+    *,
+    sampling_rate: int = 16000,
+) -> list[dict[str, int]]:
+    frame = max(1, int(round(sampling_rate * 0.02)))
+    spans: list[dict[str, int]] = []
+    start: int | None = None
+    for idx in range(0, audio.size, frame):
+        chunk = audio[idx : idx + frame]
+        active = bool(chunk.size and float(np.sqrt(np.mean(np.square(chunk)))) >= 1e-3)
+        if active and start is None:
+            start = idx
+        elif not active and start is not None:
+            spans.append({"start": start, "end": idx})
+            start = None
+    if start is not None:
+        spans.append({"start": start, "end": audio.size})
+    return spans
+
+
 def _make_segment(
     sequence: int,
     t_ini: float,
@@ -50,9 +72,16 @@ def _make_segment(
     text: str,
     *,
     speaker_code: int = 1,
-    duration_samples: int = 16000,
+    duration_samples: int | None = None,
+    audio: np.ndarray | None = None,
 ) -> TranscribedSegment:
-    audio = np.full(duration_samples, speaker_code / 10.0, dtype=np.float32)
+    if audio is None:
+        samples = (
+            duration_samples
+            if duration_samples is not None
+            else max(1, int(round((t_fim - t_ini) * 16000)))
+        )
+        audio = np.full(samples, speaker_code / 10.0, dtype=np.float32)
     return TranscribedSegment(
         sequence=sequence,
         t_ini=t_ini,
@@ -71,7 +100,11 @@ def _make_diarizer(
 ) -> PyannoteDiarizer:
     cfg = config or DiarizationConfig(device="cpu", hf_token="hf_valid_token")
     pipeline = _MinimalPipeline(_VectorMapExtractor(mapping))
-    return PyannoteDiarizer(cfg, pipeline_factory=lambda *_a, **_kw: pipeline)
+    return PyannoteDiarizer(
+        cfg,
+        pipeline_factory=lambda *_a, **_kw: pipeline,
+        speech_detector=_energy_speech_detector,
+    )
 
 
 class TestDegradedAndStrictModes:
@@ -158,13 +191,13 @@ class TestMultiSpeakerAndEnrollment:
         )
 
         s0 = session.process_segment_sync(_make_segment(0, 0.0, 2.0, "Oi", speaker_code=1))
-        s1 = session.process_segment_sync(_make_segment(1, 2.0, 4.0, "Tudo bem?", speaker_code=2))
-        s2 = session.process_segment_sync(_make_segment(2, 4.0, 6.0, "Sim!", speaker_code=1))
+        s1 = session.process_segment_sync(_make_segment(1, 2.0, 5.2, "Tudo bem?", speaker_code=2))
+        s2 = session.process_segment_sync(_make_segment(2, 5.2, 7.2, "Sim!", speaker_code=1))
         # Short utterance (< 0.4s) should NOT create a spurious voice
         s3 = session.process_segment_sync(
-            _make_segment(3, 6.0, 6.2, "hm", speaker_code=3, duration_samples=3200)
+            _make_segment(3, 7.2, 7.4, "hm", speaker_code=3, duration_samples=3200)
         )
-        s4 = session.process_segment_sync(_make_segment(4, 7.0, 9.0, "Vamos lá", speaker_code=3))
+        s4 = session.process_segment_sync(_make_segment(4, 8.0, 11.5, "Vamos lá", speaker_code=3))
 
         assert statuses[0].status == "ready"
         assert s0.voice_id == "Voz 1" and s0.is_new_voice is True
@@ -211,6 +244,19 @@ class TestMultiSpeakerAndEnrollment:
             assert session.segments[idx].speaker_name == "Ana Silva"
             assert session.segments[idx].voice_id == "Voz 1"
 
+        # Enrolling Voz 2 with the same name ("  ana silva  ") merges Voz 2 into Voz 1
+        merge_event = session.enroll_voice_sync("Voz 2", "  ana silva  ")
+        assert merge_event.is_merged is True
+        assert merge_event.voice_id == "Voz 1"
+        assert merge_event.merged_from_voice_id == "Voz 2"
+        assert merge_event.merged_into_voice_id == "Voz 1"
+        assert merge_event.new_name == "Ana Silva"
+        assert session.resolve_voice_id("Voz 2") == "Voz 1"
+        assert session.registry.get_voice("Voz 2") is None
+        assert session.segments[1].voice_id == "Voz 1"
+        assert session.segments[1].speaker_name == "Ana Silva"
+        assert session.segments[1].is_enrolled is True
+
 
 class TestAsyncStreamAndCancellation:
     def test_async_process_stream_with_async_callbacks_and_enroll(self) -> None:
@@ -232,8 +278,8 @@ class TestAsyncStreamAndCancellation:
             seen_renames.append(ev.new_name)
 
         async def source_stream() -> AsyncIterator[TranscribedSegment]:
-            yield _make_segment(0, 0.0, 1.5, "Primeira fala", speaker_code=1)
-            yield _make_segment(1, 1.5, 3.0, "Segunda fala", speaker_code=2)
+            yield _make_segment(0, 0.0, 2.0, "Primeira fala", speaker_code=1)
+            yield _make_segment(1, 2.0, 5.5, "Segunda fala", speaker_code=2)
 
         async def scenario() -> None:
             session = SpeakerDiarizationSession(
@@ -397,14 +443,42 @@ class TestVoiceStabilityAndDiagnosticLogs:
             on_voice_detected=detected.append,
         )
 
+        # Clearly distinct long turn (>= 3.0s) separates speaker 2 immediately
         s0 = session.process_segment_sync(_make_segment(0, 0.0, 2.0, "Bom dia", speaker_code=1))
-        s1 = session.process_segment_sync(_make_segment(1, 2.5, 4.5, "Bom dia!", speaker_code=2))
+        s1 = session.process_segment_sync(_make_segment(1, 2.5, 5.8, "Bom dia!", speaker_code=2))
         s2 = session.process_segment_sync(
-            _make_segment(2, 5.0, 7.0, "Vamos começar", speaker_code=1)
+            _make_segment(2, 6.0, 8.0, "Vamos começar", speaker_code=1)
         )
-        s3 = session.process_segment_sync(_make_segment(3, 7.5, 9.5, "Com certeza", speaker_code=2))
+        s3 = session.process_segment_sync(
+            _make_segment(3, 8.5, 10.5, "Com certeza", speaker_code=2)
+        )
 
         assert [s.voice_id for s in (s0, s1, s2, s3)] == ["Voz 1", "Voz 2", "Voz 1", "Voz 2"]
+        assert [ev.voice_id for ev in detected] == ["Voz 1", "Voz 2"]
+
+    def test_isolated_outlier_does_not_split_and_consistent_second_speaker_confirms(self) -> None:
+        base = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        outlier = np.array([0.42, float(np.sqrt(1.0 - 0.42**2)), 0.0], dtype=np.float32)
+        speaker2 = np.array([0.38, 0.0, float(np.sqrt(1.0 - 0.38**2))], dtype=np.float32)
+        mapping = {1: base, 2: outlier, 3: speaker2}
+        detected: list[VoiceDetectedEvent] = []
+        session = SpeakerDiarizationSession(
+            diarizer=_make_diarizer(mapping),
+            on_voice_detected=detected.append,
+        )
+
+        s0 = session.process_segment_sync(_make_segment(0, 0.0, 2.5, "Fala 1", speaker_code=1))
+        # Single outlier does not create Voz 2
+        s1 = session.process_segment_sync(_make_segment(1, 3.0, 5.0, "Ruído", speaker_code=2))
+        assert s0.voice_id == "Voz 1"
+        assert s1.voice_id == "Voz 1" and s1.is_new_voice is False
+        assert len(session.voices) == 1
+
+        # Consistent second speaker needs 2 hits in grey zone to confirm Voz 2
+        s2 = session.process_segment_sync(_make_segment(2, 5.5, 7.5, "Oi", speaker_code=3))
+        s3 = session.process_segment_sync(_make_segment(3, 8.0, 10.0, "Tudo certo", speaker_code=3))
+        assert s2.voice_id == "Voz 1" and s2.is_new_voice is False
+        assert s3.voice_id == "Voz 2" and s3.is_new_voice is True
         assert [ev.voice_id for ev in detected] == ["Voz 1", "Voz 2"]
 
     def test_short_segment_on_empty_registry_emits_unknown_without_voice_event(
@@ -432,3 +506,72 @@ class TestVoiceStabilityAndDiagnosticLogs:
         assert len(session.voices) == 0
         assert "voice_id=None" in caplog.text
         assert "duration_s=0.900" in caplog.text
+
+    def test_raw_long_segment_with_short_active_speech_does_not_create_new_voice(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        mapping = {
+            1: np.array([1.0, 0.0], dtype=np.float32),
+            2: np.array([0.0, 1.0], dtype=np.float32),
+        }
+        detected: list[VoiceDetectedEvent] = []
+        session = SpeakerDiarizationSession(
+            diarizer=_make_diarizer(mapping),
+            on_voice_detected=detected.append,
+        )
+
+        # First segment: 2.0s active speech -> creates Voz 1
+        s0 = session.process_segment_sync(_make_segment(0, 0.0, 2.0, "Bom dia", speaker_code=1))
+        assert s0.voice_id == "Voz 1"
+
+        # Second segment: 2.0s raw duration, but only 0.9s active speech (1.1s silence)
+        padded_audio = np.concatenate(
+            [
+                np.zeros(8000, dtype=np.float32),
+                np.full(14400, 0.2, dtype=np.float32),
+                np.zeros(9600, dtype=np.float32),
+            ]
+        )
+        with caplog.at_level(logging.DEBUG, logger="diarization.session"):
+            s1 = session.process_segment_sync(
+                _make_segment(1, 2.5, 4.5, "Pois é", audio=padded_audio)
+            )
+
+        assert s1.voice_id == "Voz 1"
+        assert s1.is_new_voice is False
+        assert len(detected) == 1
+        assert len(session.voices) == 1
+        assert "raw_duration_s=2.000" in caplog.text
+        assert "active_duration_s=0.900" in caplog.text
+
+    def test_enrolling_already_merged_voice_raises_not_found_and_preserves_target(self) -> None:
+        mapping = {
+            1: np.array([1.0, 0.0, 0.0], dtype=np.float32),
+            2: np.array([0.0, 1.0, 0.0], dtype=np.float32),
+        }
+        session = SpeakerDiarizationSession(diarizer=_make_diarizer(mapping))
+
+        session.process_segment_sync(_make_segment(0, 0.0, 2.5, "Olá", speaker_code=1))
+        session.process_segment_sync(_make_segment(1, 3.0, 6.5, "Oi", speaker_code=2))
+        assert [v.voice_id for v in session.voices] == ["Voz 1", "Voz 2"]
+
+        session.enroll_voice_sync("Voz 1", "Ana")
+        merge_event = session.enroll_voice_sync("Voz 2", "Ana")
+        assert merge_event.is_merged is True
+        assert merge_event.merged_from_voice_id == "Voz 2"
+        assert merge_event.merged_into_voice_id == "Voz 1"
+
+        # Late rename targeting already-merged Voz 2 must fail and leave Voz 1 intact
+        with pytest.raises(VoiceNotFoundError):
+            session.enroll_voice_sync("Voz 2", "Carlos")
+
+        assert [v.voice_id for v in session.voices] == ["Voz 1"]
+        voice_1 = session.registry.get_voice("Voz 1")
+        assert voice_1 is not None
+        assert voice_1.speaker_name == "Ana"
+        assert all(
+            seg.voice_id == "Voz 1" and seg.speaker_name == "Ana" for seg in session.segments
+        )
+        # In-flight redirect resolution must still map Voz 2 -> Voz 1
+        assert session.resolve_voice_id("Voz 2") == "Voz 1"

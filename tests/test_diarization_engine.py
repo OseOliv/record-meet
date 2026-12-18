@@ -24,6 +24,28 @@ from diarization.models import (
 from preflight import CudaProbeResult
 
 
+def _energy_speech_detector(
+    audio: np.ndarray,
+    *,
+    sampling_rate: int = 16000,
+) -> list[dict[str, int]]:
+    """Deterministic energy-based VAD stand-in for synthetic constant-amplitude test arrays."""
+    frame = max(1, int(round(sampling_rate * 0.02)))
+    spans: list[dict[str, int]] = []
+    start: int | None = None
+    for idx in range(0, audio.size, frame):
+        chunk = audio[idx : idx + frame]
+        active = bool(chunk.size and float(np.sqrt(np.mean(np.square(chunk)))) >= 1e-3)
+        if active and start is None:
+            start = idx
+        elif not active and start is not None:
+            spans.append({"start": start, "end": idx})
+            start = None
+    if start is not None:
+        spans.append({"start": start, "end": audio.size})
+    return spans
+
+
 def _ok_cuda_probe() -> CudaProbeResult:
     return CudaProbeResult(
         torch_available=True,
@@ -259,6 +281,7 @@ class TestPyannoteDiarizerLoad:
         diarizer_extract = PyannoteDiarizer(
             DiarizationConfig(device="cpu", hf_token=secret),
             pipeline_factory=lambda *_a, **_kw: _FakePipeline(embedding=failing_extractor),
+            speech_detector=_energy_speech_detector,
         )
         with pytest.raises(EmbeddingExtractionError) as extract_exc:
             diarizer_extract.extract_embedding(np.ones(16000, dtype=np.float32))
@@ -417,6 +440,7 @@ class TestPyannoteDiarizerInference:
         diarizer = PyannoteDiarizer(
             DiarizationConfig(device="cpu", hf_token="hf_valid", min_embedding_duration_s=0.4),
             pipeline_factory=lambda *_a, **_kw: _FakePipeline(embedding=extractor),
+            speech_detector=_energy_speech_detector,
         )
 
         assert diarizer.extract_embedding(np.array([], dtype=np.float32)) is None
@@ -438,6 +462,7 @@ class TestPyannoteDiarizerInference:
         diarizer_dict = PyannoteDiarizer(
             DiarizationConfig(device="cpu", hf_token="hf_valid"),
             pipeline_factory=lambda *_a, **_kw: _FakePipeline(embedding=dict_extractor),
+            speech_detector=_energy_speech_detector,
         )
         emb_dict = diarizer_dict.extract_embedding(np.ones(16000, dtype=np.float32))
         assert emb_dict is not None
@@ -449,6 +474,7 @@ class TestPyannoteDiarizerInference:
         diarizer_inf = PyannoteDiarizer(
             DiarizationConfig(device="cpu", hf_token="hf_valid"),
             pipeline_factory=lambda *_a, **_kw: _FakePipeline(embedding=inference_extractor),
+            speech_detector=_energy_speech_detector,
         )
         emb_inf = diarizer_inf.extract_embedding(np.ones(16000, dtype=np.float32))
         assert emb_inf is not None
@@ -466,7 +492,12 @@ class TestPyannoteDiarizerInference:
         )
         secret = "hf_debug_log_secret_token"
         diarizer = PyannoteDiarizer(
-            DiarizationConfig(device="cpu", hf_token=secret, min_embedding_duration_s=0.4),
+            DiarizationConfig(
+                device="cpu",
+                hf_token=secret,
+                min_embedding_duration_s=0.4,
+                use_vad_for_embeddings=False,
+            ),
             pipeline_factory=lambda *_a, **_kw: _FakePipeline(embedding=extractor),
         )
 
@@ -511,13 +542,80 @@ class TestPyannoteDiarizerInference:
         assert "raw_duration_s=2.000" in caplog.text
         assert "active_duration_s=1.040" in caplog.text
         assert "embedding_dim=2" in caplog.text
+        assert "speech_source=rms" in caplog.text
         assert secret not in caplog.text
+
+    def test_extract_embedding_result_uses_vad_removes_internal_pauses_and_falls_back_to_rms(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        extractor = _FakeEmbeddingExtractor(
+            vector=np.array([3.0, 4.0], dtype=np.float32),
+            min_num_samples=400,
+        )
+        # 0.5s speech + 0.5s silence + 0.5s speech = 1.5s raw, 1.0s active
+        audio_with_pause = np.concatenate(
+            [
+                np.full(8000, 0.25, dtype=np.float32),
+                np.zeros(8000, dtype=np.float32),
+                np.full(8000, 0.25, dtype=np.float32),
+            ]
+        )
+
+        # 1. VAD path removes internal pauses and reports active_duration_s
+        diarizer_vad = PyannoteDiarizer(
+            DiarizationConfig(device="cpu", hf_token="hf_valid", use_vad_for_embeddings=True),
+            pipeline_factory=lambda *_a, **_kw: _FakePipeline(embedding=extractor),
+            speech_detector=lambda _audio, *, sampling_rate=16000: [
+                {"start": 16000, "end": 24000},
+                {"start": 0, "end": 8000},
+            ],
+        )
+        result = diarizer_vad.extract_embedding_result(audio_with_pause)
+        assert result is not None
+        assert result.speech_source == "vad"
+        assert result.raw_duration_s == pytest.approx(1.5)
+        assert result.active_duration_s == pytest.approx(1.0)
+        assert extractor.calls[-1].shape == (1, 1, 16000)
+
+        # 2. VAD returning [] rejects non-speech noise without invoking extractor
+        extractor.calls.clear()
+        diarizer_no_speech = PyannoteDiarizer(
+            DiarizationConfig(device="cpu", hf_token="hf_valid", use_vad_for_embeddings=True),
+            pipeline_factory=lambda *_a, **_kw: _FakePipeline(embedding=extractor),
+            speech_detector=lambda _audio, *, sampling_rate=16000: [],
+        )
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger="diarization.engine"):
+            assert diarizer_no_speech.extract_embedding_result(audio_with_pause) is None
+        assert len(extractor.calls) == 0
+        assert "reason=vad_no_speech" in caplog.text
+
+        # 3. VAD raising exception falls back safely to RMS (which also removes >=200ms pauses)
+        def broken_vad(_audio: np.ndarray, *, sampling_rate: int = 16000) -> list[dict[str, int]]:
+            raise RuntimeError("onnx vad unavailable")
+
+        diarizer_fallback = PyannoteDiarizer(
+            DiarizationConfig(device="cpu", hf_token="hf_valid", use_vad_for_embeddings=True),
+            pipeline_factory=lambda *_a, **_kw: _FakePipeline(embedding=extractor),
+            speech_detector=broken_vad,
+        )
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger="diarization.engine"):
+            fallback_res = diarizer_fallback.extract_embedding_result(audio_with_pause)
+        assert fallback_res is not None
+        assert fallback_res.speech_source == "rms"
+        assert fallback_res.raw_duration_s == pytest.approx(1.5)
+        # Two 8000-sample bursts + 1 pad frame (320 samples) on each side of the gap = 16640 samples
+        assert fallback_res.active_duration_s == pytest.approx(16640 / 16000)
+        assert "falling back to RMS" in caplog.text
 
     def test_extract_embedding_validation_and_error_wrapping(self) -> None:
         bad_extractor = _FakeEmbeddingExtractor(vector=np.array([1.0, float("nan")]))
         diarizer = PyannoteDiarizer(
             DiarizationConfig(device="cpu", hf_token="hf_valid"),
             pipeline_factory=lambda *_a, **_kw: _FakePipeline(embedding=bad_extractor),
+            speech_detector=_energy_speech_detector,
         )
         with pytest.raises(ValueError, match="16000 Hz"):
             diarizer.extract_embedding(np.ones(16000, dtype=np.float32), sample_rate=8000)

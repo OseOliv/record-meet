@@ -29,7 +29,14 @@ from diarization.models import (
     VoiceProfile,
 )
 from diarization.session import SpeakerDiarizationSession
-from storage.models import MeetingNotFoundError, MeetingRecord, SegmentRecord, VoiceRecord
+from storage.models import (
+    MeetingNotFoundError,
+    MeetingRecord,
+    SegmentRecord,
+    VoiceRecord,
+    VoiceRenameResult,
+)
+from storage.repository import _combine_centroids
 from transcription.models import DeviceResolution, TranscribedSegment
 from web.schemas import (
     RecordingConflictError,
@@ -122,34 +129,144 @@ class InMemoryMeetingRepository:
         self.voices[meeting_id][profile.voice_id] = record
         return record
 
-    def rename_voice(self, meeting_id: int, voice_id: str, new_name: str) -> int:
+    def rename_or_merge_voice(
+        self,
+        meeting_id: int,
+        voice_id: str,
+        new_name: str,
+        *,
+        merged_profile: VoiceProfile | None = None,
+    ) -> VoiceRenameResult:
         if meeting_id not in self.meetings:
             raise MeetingNotFoundError(f"Meeting with id={meeting_id} was not found.")
-        existing = self.voices[meeting_id].get(voice_id)
-        row_id = existing.id if existing else self._next_voice_row_id
-        if existing is None:
+        cleaned_voice_id = voice_id.strip()
+        cleaned_name = new_name.strip()
+        target_key = cleaned_name.casefold()
+
+        ordered = sorted(self.voices[meeting_id].values(), key=lambda v: v.id)
+        source = self.voices[meeting_id].get(cleaned_voice_id)
+        previous_name = source.speaker_name if source is not None else cleaned_voice_id
+        target = next(
+            (
+                v
+                for v in ordered
+                if v.voice_id != cleaned_voice_id
+                and (v.display_name or v.voice_id).strip().casefold() == target_key
+            ),
+            None,
+        )
+
+        if target is not None:
+            target_name = target.display_name or cleaned_name
+            if merged_profile is not None:
+                centroid: tuple[float, ...] | None = tuple(
+                    float(x) for x in merged_profile.centroid.tolist()
+                )
+                sample_count = merged_profile.sample_count
+                total_speech_s = float(merged_profile.total_speech_s)
+            elif source is not None:
+                t_w = (
+                    float(target.total_speech_s)
+                    if target.total_speech_s > 0.0
+                    else float(max(target.sample_count, 1))
+                )
+                s_w = (
+                    float(source.total_speech_s)
+                    if source.total_speech_s > 0.0
+                    else float(max(source.sample_count, 1))
+                )
+                combined = _combine_centroids(target.centroid, t_w, source.centroid, s_w)
+                centroid = tuple(combined) if combined is not None else None
+                sample_count = target.sample_count + source.sample_count
+                total_speech_s = float(target.total_speech_s) + float(source.total_speech_s)
+            else:
+                centroid = target.centroid
+                sample_count = target.sample_count
+                total_speech_s = target.total_speech_s
+
+            merged_record = VoiceRecord(
+                id=target.id,
+                meeting_id=meeting_id,
+                voice_id=target.voice_id,
+                display_name=target_name,
+                centroid=centroid,
+                sample_count=sample_count,
+                total_speech_s=total_speech_s,
+            )
+            self.voices[meeting_id][target.voice_id] = merged_record
+            self.voices[meeting_id].pop(cleaned_voice_id, None)
+
+            updated = 0
+            new_segments: list[SegmentRecord] = []
+            for seg in self.segments[meeting_id]:
+                if seg.voice_id == cleaned_voice_id or (
+                    seg.voice_id is None and seg.t_falante == cleaned_voice_id
+                ):
+                    new_segments.append(
+                        SegmentRecord(
+                            id=seg.id,
+                            meeting_id=seg.meeting_id,
+                            t_ini=seg.t_ini,
+                            t_fim=seg.t_fim,
+                            voice_id=target.voice_id,
+                            t_falante=target_name,
+                            texto=seg.texto,
+                        )
+                    )
+                    updated += 1
+                elif seg.voice_id == target.voice_id and seg.t_falante != target_name:
+                    new_segments.append(
+                        SegmentRecord(
+                            id=seg.id,
+                            meeting_id=seg.meeting_id,
+                            t_ini=seg.t_ini,
+                            t_fim=seg.t_fim,
+                            voice_id=target.voice_id,
+                            t_falante=target_name,
+                            texto=seg.texto,
+                        )
+                    )
+                    updated += 1
+                else:
+                    new_segments.append(seg)
+            self.segments[meeting_id] = new_segments
+            return VoiceRenameResult(
+                meeting_id=meeting_id,
+                voice=merged_record,
+                previous_name=previous_name,
+                updated_segments=updated,
+                merged=True,
+                merged_from_voice_id=cleaned_voice_id,
+                merged_into_voice_id=target.voice_id,
+            )
+
+        row_id = source.id if source else self._next_voice_row_id
+        if source is None:
             self._next_voice_row_id += 1
-        self.voices[meeting_id][voice_id] = VoiceRecord(
+        updated_record = VoiceRecord(
             id=row_id,
             meeting_id=meeting_id,
-            voice_id=voice_id,
-            display_name=new_name,
-            centroid=existing.centroid if existing else None,
-            sample_count=existing.sample_count if existing else 1,
-            total_speech_s=existing.total_speech_s if existing else 0.0,
+            voice_id=cleaned_voice_id,
+            display_name=cleaned_name,
+            centroid=source.centroid if source else None,
+            sample_count=source.sample_count if source else 1,
+            total_speech_s=source.total_speech_s if source else 0.0,
         )
+        self.voices[meeting_id][cleaned_voice_id] = updated_record
         updated = 0
-        new_segments: list[SegmentRecord] = []
+        new_segments = []
         for seg in self.segments[meeting_id]:
-            if seg.voice_id == voice_id or (seg.voice_id is None and seg.t_falante == voice_id):
+            if seg.voice_id == cleaned_voice_id or (
+                seg.voice_id is None and seg.t_falante == cleaned_voice_id
+            ):
                 new_segments.append(
                     SegmentRecord(
                         id=seg.id,
                         meeting_id=seg.meeting_id,
                         t_ini=seg.t_ini,
                         t_fim=seg.t_fim,
-                        voice_id=voice_id,
-                        t_falante=new_name,
+                        voice_id=cleaned_voice_id,
+                        t_falante=cleaned_name,
                         texto=seg.texto,
                     )
                 )
@@ -157,7 +274,16 @@ class InMemoryMeetingRepository:
             else:
                 new_segments.append(seg)
         self.segments[meeting_id] = new_segments
-        return updated
+        return VoiceRenameResult(
+            meeting_id=meeting_id,
+            voice=updated_record,
+            previous_name=previous_name,
+            updated_segments=updated,
+            merged=False,
+        )
+
+    def rename_voice(self, meeting_id: int, voice_id: str, new_name: str) -> int:
+        return self.rename_or_merge_voice(meeting_id, voice_id, new_name).updated_segments
 
     def list_voices(self, meeting_id: int) -> list[VoiceRecord]:
         if meeting_id not in self.meetings:
@@ -1317,5 +1443,188 @@ def test_mic_runtime_failure_keeps_sink_recording_and_fatal_sink_stops_both() ->
         assert manager2.state == RecordingState.ERROR
         assert sink_caps[0].stopped is True
         assert mic_caps[0].stopped is True
+
+    asyncio.run(_run())
+
+
+def test_enroll_voice_merges_duplicate_name_and_blocks_resurrection() -> None:
+    async def _run() -> None:
+        settings = Settings(_env_file=None, device="cpu")
+        repo = InMemoryMeetingRepository()
+        ws = _RecordingWSManager()
+
+        class _TwoSpeakerDiarizer(_FakeDiarizer):
+            def __init__(self, config: DiarizationConfig) -> None:
+                super().__init__(config)
+                self._vectors = [
+                    np.array([1.0, 0.0, 0.0], dtype=np.float32),
+                    np.array([0.0, 1.0, 0.0], dtype=np.float32),
+                ]
+                self._idx = 0
+
+            def extract_embedding(
+                self,
+                audio: np.ndarray,
+                sample_rate: int = 16000,
+            ) -> np.ndarray | None:
+                vec = self._vectors[min(self._idx, len(self._vectors) - 1)]
+                self._idx += 1
+                return vec
+
+        class _LongTwoSpeakerTranscriber(_FakeStreamingTranscriber):
+            async def process_chunk(self, chunk: AudioChunk) -> list[TranscribedSegment]:
+                return [
+                    TranscribedSegment(
+                        sequence=chunk.sequence,
+                        t_ini=chunk.timestamp_s,
+                        t_fim=chunk.timestamp_s + 3.5,
+                        text=f"Fala {chunk.sequence}",
+                        audio=np.full(16000, 0.2, dtype=np.float32),
+                        sample_rate=16000,
+                    )
+                ]
+
+        manager = RecordingSessionManager(
+            settings,
+            repository=repo,  # type: ignore[arg-type]
+            ws_manager=ws,
+            capture_factory=lambda cfg, cb: _FakeCapture(
+                cfg,
+                cb,
+                chunks_to_emit=[_make_chunk(0, 0.0), _make_chunk(1, 4.0)],
+                wait_for_stop=True,
+            ),
+            transcriber_factory=lambda _c, _w: _LongTwoSpeakerTranscriber(),
+            diarization_session_factory=lambda c, _d, vd, st: SpeakerDiarizationSession(
+                c,
+                diarizer=_TwoSpeakerDiarizer(c),
+                on_voice_detected=vd,
+                on_status=st,
+            ),
+        )
+
+        started = await manager.start_recording(titulo="Merge Live")
+        meeting_id = started.meeting.id
+        for _ in range(50):
+            if len(repo.segments[meeting_id]) >= 2:
+                break
+            await asyncio.sleep(0.01)
+
+        assert len(repo.list_voices(meeting_id)) == 2
+        first_rename = await manager.enroll_voice(meeting_id, "Voz 1", "Ana")
+        assert first_rename.merged is False
+        assert first_rename.voice_id == "Voz 1"
+
+        # Renaming Voz 2 to "  ana  " merges into Voz 1 (case-insensitive + trimmed)
+        merged_resp = await manager.enroll_voice(meeting_id, "Voz 2", "  ana  ")
+        assert merged_resp.merged is True
+        assert merged_resp.voice_id == "Voz 1"
+        assert merged_resp.speaker_name == "Ana"
+        assert merged_resp.merged_from_voice_id == "Voz 2"
+        assert merged_resp.merged_into_voice_id == "Voz 1"
+        assert merged_resp.target_voice is not None
+        assert merged_resp.target_voice.voice_id == "Voz 1"
+        assert merged_resp.target_voice.sample_count == 2
+        assert [v.voice_id for v in repo.list_voices(meeting_id)] == ["Voz 1"]
+        assert all(
+            s.voice_id == "Voz 1" and s.t_falante == "Ana" for s in repo.segments[meeting_id]
+        )
+
+        # Late rename targeting already-merged Voz 2 must return 404 (ResourceNotFoundError),
+        # keep Voz 1 as "Ana", and NEVER resurrect Voz 2 in memory or repository
+        with pytest.raises(ResourceNotFoundError):
+            await manager.enroll_voice(meeting_id, "Voz 2", "Carlos")
+
+        assert [v.voice_id for v in repo.list_voices(meeting_id)] == ["Voz 1"]
+        assert repo.list_voices(meeting_id)[0].speaker_name == "Ana"
+        diarization_ref = manager._active_diarization
+        assert diarization_ref is not None
+        assert [v.voice_id for v in diarization_ref.voices] == ["Voz 1"]
+        assert diarization_ref.voices[0].speaker_name == "Ana"
+
+        # In-flight segment carrying stale "Voz 2" (even with is_new_voice=True) must NOT
+        # resurrect Voz 2 in repository and must clear is_new_voice in the WS broadcast
+        stale_segment = DiarizedSegment(
+            sequence=99,
+            t_ini=8.0,
+            t_fim=10.0,
+            text="Em voo",
+            voice_id="Voz 2",
+            speaker_name="Voz 2",
+            is_new_voice=True,
+            is_enrolled=False,
+        )
+        await manager._persist_and_broadcast_segment(
+            meeting_id,
+            stale_segment,
+            diarization=diarization_ref,
+        )
+        assert [v.voice_id for v in repo.list_voices(meeting_id)] == ["Voz 1"]
+        assert repo.segments[meeting_id][-1].voice_id == "Voz 1"
+        assert repo.segments[meeting_id][-1].t_falante == "Ana"
+        ws_segments = [ev for ev in ws.events if ev.get("type") == "segment"]
+        assert ws_segments[-1]["voice_id"] == "Voz 1"
+        assert ws_segments[-1]["is_new_voice"] is False
+
+        await manager.stop_recording()
+
+        # Historical meeting merge (without active diarization session)
+        hist = repo.create_meeting(titulo="Histórica")
+        repo.upsert_voice(
+            hist.id,
+            VoiceProfile(
+                voice_id="Voz 1",
+                display_name="Carlos",
+                centroid=np.array([1.0, 0.0], dtype=np.float32),
+                sample_count=2,
+                total_speech_s=4.0,
+            ),
+        )
+        repo.upsert_voice(
+            hist.id,
+            VoiceProfile(
+                voice_id="Voz 2",
+                display_name=None,
+                centroid=np.array([0.0, 1.0], dtype=np.float32),
+                sample_count=1,
+                total_speech_s=2.0,
+            ),
+        )
+        repo.add_diarized_segment(
+            hist.id,
+            DiarizedSegment(
+                sequence=0,
+                t_ini=0.0,
+                t_fim=2.0,
+                text="A",
+                voice_id="Voz 1",
+                speaker_name="Carlos",
+            ),
+        )
+        repo.add_diarized_segment(
+            hist.id,
+            DiarizedSegment(
+                sequence=1,
+                t_ini=3.0,
+                t_fim=5.0,
+                text="B",
+                voice_id="Voz 2",
+                speaker_name="Voz 2",
+            ),
+        )
+
+        hist_merge = await manager.enroll_voice(hist.id, "Voz 2", "CARLOS")
+        assert hist_merge.merged is True
+        assert hist_merge.voice_id == "Voz 1"
+        assert hist_merge.speaker_name == "Carlos"
+        assert hist_merge.merged_from_voice_id == "Voz 2"
+        assert hist_merge.merged_into_voice_id == "Voz 1"
+        assert hist_merge.target_voice is not None
+        assert hist_merge.target_voice.sample_count == 3
+        assert hist_merge.target_voice.total_speech_s == pytest.approx(6.0)
+        assert [v.voice_id for v in repo.list_voices(hist.id)] == ["Voz 1"]
+        assert all(
+            s.voice_id == "Voz 1" and s.t_falante == "Carlos" for s in repo.segments[hist.id]
+        )
 
     asyncio.run(_run())

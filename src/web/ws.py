@@ -12,7 +12,13 @@ from fastapi import WebSocket
 from diarization.models import VoiceDetectedEvent
 from storage.models import SegmentRecord
 from transcription.models import format_timestamp_mmss
-from web.schemas import RecordingState, SinkInfoResponse, SourceInfoResponse, StatusResponse
+from web.schemas import (
+    RecordingState,
+    SinkInfoResponse,
+    SourceInfoResponse,
+    StatusResponse,
+    VoiceResponse,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -152,9 +158,13 @@ def build_voice_renamed_event(
     previous_name: str,
     new_name: str,
     updated_count: int,
+    merged: bool = False,
+    merged_from_voice_id: str | None = None,
+    merged_into_voice_id: str | None = None,
+    target_voice: VoiceResponse | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a ``voice_renamed`` WebSocket event payload."""
-    return {
+    payload: dict[str, Any] = {
         "type": "voice_renamed",
         "meeting_id": meeting_id,
         "voice_id": voice_id,
@@ -163,6 +173,15 @@ def build_voice_renamed_event(
         "speaker_name": new_name,
         "updated_count": updated_count,
     }
+    if merged:
+        payload["merged"] = True
+        payload["merged_from_voice_id"] = merged_from_voice_id
+        payload["merged_into_voice_id"] = merged_into_voice_id
+        if isinstance(target_voice, VoiceResponse):
+            payload["target_voice"] = target_voice.model_dump()
+        elif target_voice is not None:
+            payload["target_voice"] = dict(target_voice)
+    return payload
 
 
 def build_status_event(

@@ -219,6 +219,19 @@ def test_diarized_segment_upsert_voice_and_rename_voice_flows(
     by_id = {v.voice_id: v for v in voices}
     assert by_id["Voz 1"].display_name == "Carla Mendes"
 
+    # Renaming Voz 2 to " carla mendes " merges into Voz 1 atomically
+    merge_res = repo.rename_or_merge_voice(meeting.id, "Voz 2", "  carla mendes  ")
+    assert merge_res.merged is True
+    assert merge_res.merged_from_voice_id == "Voz 2"
+    assert merge_res.merged_into_voice_id == "Voz 1"
+    assert merge_res.voice.voice_id == "Voz 1"
+    assert merge_res.voice.display_name == "Carla Mendes"
+    assert [v.voice_id for v in repo.list_voices(meeting.id)] == ["Voz 1"]
+    assert all(
+        s.voice_id == "Voz 1" and s.t_falante == "Carla Mendes"
+        for s in repo.get_segments(meeting.id)
+    )
+
 
 def test_list_meetings_ordering_delete_cascade_and_end_to_end_export(
     migrated_db: DatabaseManager,

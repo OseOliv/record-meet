@@ -18,6 +18,7 @@ from diarization.models import (
     DiarizationStatusEvent,
     DiarizedSegment,
     EmbeddingExtractionError,
+    ExtractedEmbedding,
     GatedModelAccessError,
     MissingHFTokenError,
     SpeakerTurn,
@@ -53,6 +54,11 @@ class TestDiarizationConfig:
             diarization_model="pyannote/speaker-diarization-3.1",
             diarization_embedding_model="pyannote/wespeaker-voxceleb-resnet34-LM",
             diarization_similarity_threshold=0.78,
+            diarization_min_new_voice_duration_s=1.8,
+            diarization_short_segment_similarity_threshold=0.40,
+            diarization_new_voice_confirmation_count=3,
+            diarization_instant_new_voice_similarity_threshold=0.22,
+            diarization_instant_new_voice_duration_s=3.5,
         )
         cfg = DiarizationConfig.from_settings(settings, cache_dir=str(tmp_path))
 
@@ -60,8 +66,12 @@ class TestDiarizationConfig:
         assert cfg.pipeline_model == DEFAULT_DIARIZATION_MODEL
         assert cfg.embedding_model == "pyannote/wespeaker-voxceleb-resnet34-LM"
         assert cfg.similarity_threshold == 0.78
-        assert cfg.min_new_voice_duration_s == 1.5
-        assert cfg.short_segment_similarity_threshold == 0.35
+        assert cfg.min_new_voice_duration_s == 1.8
+        assert cfg.short_segment_similarity_threshold == 0.40
+        assert cfg.new_voice_confirmation_count == 3
+        assert cfg.instant_new_voice_similarity_threshold == 0.22
+        assert cfg.instant_new_voice_duration_s == 3.5
+        assert cfg.use_vad_for_embeddings is True
         assert cfg.has_hf_token is True
         assert cfg.get_hf_token() == secret
         assert cfg.cache_dir == tmp_path
@@ -73,6 +83,10 @@ class TestDiarizationConfig:
         assert cfg.similarity_threshold == 0.55
         assert cfg.min_new_voice_duration_s == 1.5
         assert cfg.short_segment_similarity_threshold == 0.35
+        assert cfg.new_voice_confirmation_count == 2
+        assert cfg.instant_new_voice_similarity_threshold == 0.25
+        assert cfg.instant_new_voice_duration_s == 3.0
+        assert cfg.use_vad_for_embeddings is True
 
     def test_hf_token_normalization_and_masking(self) -> None:
         assert DiarizationConfig(hf_token="   ").hf_token is None
@@ -109,6 +123,15 @@ class TestDiarizationConfig:
             {"short_segment_similarity_threshold": float("nan")},
             {"short_segment_similarity_threshold": float("inf")},
             {"short_segment_similarity_threshold": False},
+            {"new_voice_confirmation_count": 0},
+            {"new_voice_confirmation_count": -1},
+            {"new_voice_confirmation_count": True},
+            {"instant_new_voice_similarity_threshold": -0.1},
+            {"instant_new_voice_similarity_threshold": 1.1},
+            {"instant_new_voice_similarity_threshold": float("nan")},
+            {"instant_new_voice_duration_s": -0.5},
+            {"instant_new_voice_duration_s": float("inf")},
+            {"use_vad_for_embeddings": "yes"},
             {"sample_rate": 0},
             {"sample_rate": True},
             {"hf_token": 12345},
@@ -225,6 +248,19 @@ class TestVoiceProfileAndMatchResult:
             centroid_updated=False,
         )
         assert short_match.centroid_updated is False
+        assert short_match.decision == "matched"
+
+        pending_match = VoiceMatchResult(
+            voice_id="Voz 1",
+            speaker_name="Voz 1",
+            similarity=0.40,
+            is_new_voice=False,
+            is_enrolled=False,
+            sample_count=2,
+            centroid_updated=False,
+            decision="pending_candidate",
+        )
+        assert pending_match.decision == "pending_candidate"
 
         with pytest.raises(ValueError):
             VoiceMatchResult(
@@ -234,6 +270,38 @@ class TestVoiceProfileAndMatchResult:
                 is_new_voice=False,
                 is_enrolled=False,
                 sample_count=1,
+            )
+
+    def test_extracted_embedding_normalization_and_validation(self) -> None:
+        extracted = ExtractedEmbedding(
+            embedding=np.array([3.0, 4.0], dtype=np.float32),
+            raw_duration_s=2.5,
+            active_duration_s=1.4,
+            speech_source="vad",
+        )
+        assert np.allclose(extracted.embedding, np.array([0.6, 0.8], dtype=np.float32))
+        assert extracted.raw_duration_s == pytest.approx(2.5)
+        assert extracted.active_duration_s == pytest.approx(1.4)
+        assert extracted.speech_source == "vad"
+
+        with pytest.raises(ValueError):
+            ExtractedEmbedding(
+                embedding=np.zeros(2, dtype=np.float32),
+                raw_duration_s=1.0,
+                active_duration_s=1.0,
+            )
+        with pytest.raises(ValueError):
+            ExtractedEmbedding(
+                embedding=np.array([1.0, 0.0], dtype=np.float32),
+                raw_duration_s=-0.1,
+                active_duration_s=0.5,
+            )
+        with pytest.raises(ValueError):
+            ExtractedEmbedding(
+                embedding=np.array([1.0, 0.0], dtype=np.float32),
+                raw_duration_s=1.0,
+                active_duration_s=0.5,
+                speech_source="other",  # type: ignore[arg-type]
             )
 
 
@@ -296,10 +364,36 @@ class TestDiarizedSegmentAndEvents:
             updated_segment_sequences=(0, 2, 5),
         )
         assert renamed.updated_count == 3
+        assert renamed.is_merged is False
         renamed_dict = renamed.to_event_dict()
         assert renamed_dict["type"] == "voice_renamed"
         assert renamed_dict["updated_segment_sequences"] == [0, 2, 5]
         assert renamed_dict["updated_count"] == 3
+        assert "merged" not in renamed_dict
+        assert "merged_from_voice_id" not in renamed_dict
+        assert "merged_into_voice_id" not in renamed_dict
+
+        merged = VoiceRenamedEvent(
+            voice_id="Voz 1",
+            previous_name="Voz 2",
+            new_name="Maria",
+            updated_segment_sequences=(1, 3),
+            merged_from_voice_id="Voz 2",
+            merged_into_voice_id="Voz 1",
+        )
+        assert merged.is_merged is True
+        merged_dict = merged.to_event_dict()
+        assert merged_dict["merged"] is True
+        assert merged_dict["merged_from_voice_id"] == "Voz 2"
+        assert merged_dict["merged_into_voice_id"] == "Voz 1"
+
+        with pytest.raises(ValueError):
+            VoiceRenamedEvent(
+                voice_id="Voz 1",
+                previous_name="Voz 2",
+                new_name="Maria",
+                merged_from_voice_id="Voz 2",
+            )
 
         status = DiarizationStatusEvent(
             status="degraded",

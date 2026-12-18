@@ -301,3 +301,7 @@ class VoiceEnrollmentResponse(BaseModel):
     speaker_name: str
     is_enrolled: bool
     updated_segments: int
+    merged: bool = False
+    merged_from_voice_id: str | None = None
+    merged_into_voice_id: str | None = None
+    target_voice: VoiceResponse | None = None

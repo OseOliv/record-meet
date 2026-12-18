@@ -109,6 +109,11 @@ class SpeakerDiarizationSession:
             similarity_threshold=self._config.similarity_threshold,
             min_new_voice_duration_s=self._config.min_new_voice_duration_s,
             short_segment_similarity_threshold=self._config.short_segment_similarity_threshold,
+            new_voice_confirmation_count=self._config.new_voice_confirmation_count,
+            instant_new_voice_similarity_threshold=(
+                self._config.instant_new_voice_similarity_threshold
+            ),
+            instant_new_voice_duration_s=self._config.instant_new_voice_duration_s,
             voice_label_prefix=self._config.voice_label_prefix,
         )
         self._on_segment = on_segment
@@ -274,14 +279,39 @@ class SpeakerDiarizationSession:
         self._degraded_reason = None
         return resolution, self._build_ready_status(resolution), None
 
+    def _extract_embedding_for_segment(
+        self,
+        segment: TranscribedSegment,
+    ) -> tuple[Any | None, float, float]:
+        raw_duration_s = segment.duration_s
+        extract_result = getattr(self._diarizer, "extract_embedding_result", None)
+        if callable(extract_result):
+            extracted = extract_result(segment.audio, segment.sample_rate)
+            if extracted is None:
+                return None, raw_duration_s, 0.0
+            return extracted.embedding, extracted.raw_duration_s, extracted.active_duration_s
+
+        embedding = self._diarizer.extract_embedding(segment.audio, segment.sample_rate)
+        if embedding is None:
+            return None, raw_duration_s, 0.0
+        return embedding, raw_duration_s, raw_duration_s
+
     def _record_segment_with_embedding(
         self,
         segment: TranscribedSegment,
         embedding: Any | None,
         *,
         degraded: bool,
+        raw_duration_s: float | None = None,
+        active_duration_s: float | None = None,
     ) -> tuple[DiarizedSegment, VoiceDetectedEvent | None]:
         threshold = self._registry.similarity_threshold
+        resolved_raw_s = segment.duration_s if raw_duration_s is None else raw_duration_s
+        resolved_active_s = (
+            (0.0 if degraded or embedding is None else resolved_raw_s)
+            if active_duration_s is None
+            else active_duration_s
+        )
         if degraded or embedding is None:
             diarized = DiarizedSegment.from_transcribed_segment(
                 segment,
@@ -294,22 +324,24 @@ class SpeakerDiarizationSession:
             )
             self._segments.append(diarized)
             logger.debug(
-                "Diarized segment (segment_sequence=%d, duration_s=%.3f, voice_id=%s, "
-                "speaker_name=%r, similarity=%s, threshold=%.3f, is_new_voice=%s, "
-                "centroid_updated=%s, degraded=%s)",
+                "Diarized segment (segment_sequence=%d, raw_duration_s=%.3f, "
+                "active_duration_s=%.3f, voice_id=%s, speaker_name=%r, similarity=%s, "
+                "threshold=%.3f, decision=%s, is_new_voice=%s, centroid_updated=%s, degraded=%s)",
                 diarized.sequence,
-                diarized.duration_s,
+                resolved_raw_s,
+                resolved_active_s,
                 None,
                 diarized.speaker_name,
                 None,
                 threshold,
+                "degraded" if degraded else "no_embedding",
                 False,
                 False,
                 degraded,
             )
             return diarized, None
 
-        match = self._registry.identify_or_create(embedding, duration_s=segment.duration_s)
+        match = self._registry.identify_or_create(embedding, duration_s=resolved_active_s)
         if match is None:
             diarized = DiarizedSegment.from_transcribed_segment(
                 segment,
@@ -322,15 +354,17 @@ class SpeakerDiarizationSession:
             )
             self._segments.append(diarized)
             logger.debug(
-                "Diarized segment (segment_sequence=%d, duration_s=%.3f, voice_id=%s, "
-                "speaker_name=%r, similarity=%s, threshold=%.3f, is_new_voice=%s, "
-                "centroid_updated=%s, degraded=%s)",
+                "Diarized segment (segment_sequence=%d, raw_duration_s=%.3f, "
+                "active_duration_s=%.3f, voice_id=%s, speaker_name=%r, similarity=%s, "
+                "threshold=%.3f, decision=%s, is_new_voice=%s, centroid_updated=%s, degraded=%s)",
                 diarized.sequence,
-                diarized.duration_s,
+                resolved_raw_s,
+                resolved_active_s,
                 None,
                 diarized.speaker_name,
                 None,
                 threshold,
+                "skipped_short_empty_registry",
                 False,
                 False,
                 False,
@@ -349,15 +383,17 @@ class SpeakerDiarizationSession:
         self._segments.append(diarized)
         similarity_str = f"{match.similarity:.4f}" if match.similarity is not None else "None"
         logger.debug(
-            "Diarized segment (segment_sequence=%d, duration_s=%.3f, voice_id=%s, "
-            "speaker_name=%r, similarity=%s, threshold=%.3f, is_new_voice=%s, "
-            "centroid_updated=%s, degraded=%s)",
+            "Diarized segment (segment_sequence=%d, raw_duration_s=%.3f, "
+            "active_duration_s=%.3f, voice_id=%s, speaker_name=%r, similarity=%s, "
+            "threshold=%.3f, decision=%s, is_new_voice=%s, centroid_updated=%s, degraded=%s)",
             diarized.sequence,
-            diarized.duration_s,
+            resolved_raw_s,
+            resolved_active_s,
             diarized.voice_id,
             diarized.speaker_name,
             similarity_str,
             threshold,
+            match.decision,
             match.is_new_voice,
             match.centroid_updated,
             False,
@@ -387,7 +423,9 @@ class SpeakerDiarizationSession:
             return diarized
 
         try:
-            embedding = self._diarizer.extract_embedding(segment.audio, segment.sample_rate)
+            embedding, raw_duration_s, active_duration_s = self._extract_embedding_for_segment(
+                segment
+            )
         except EmbeddingExtractionError as exc:
             if self._config.allow_degraded_mode:
                 logger.warning(
@@ -401,7 +439,11 @@ class SpeakerDiarizationSession:
             raise
 
         diarized, voice_event = self._record_segment_with_embedding(
-            segment, embedding, degraded=False
+            segment,
+            embedding,
+            degraded=False,
+            raw_duration_s=raw_duration_s,
+            active_duration_s=active_duration_s,
         )
         if voice_event is not None:
             _invoke_sync_callback(self._on_voice_detected, voice_event)
@@ -424,10 +466,9 @@ class SpeakerDiarizationSession:
                     diarized, _ = self._record_segment_with_embedding(segment, None, degraded=True)
                 else:
                     try:
-                        embedding = await asyncio.to_thread(
-                            self._diarizer.extract_embedding,
-                            segment.audio,
-                            segment.sample_rate,
+                        embedding, raw_duration_s, active_duration_s = await asyncio.to_thread(
+                            self._extract_embedding_for_segment,
+                            segment,
                         )
                     except EmbeddingExtractionError as exc:
                         if self._config.allow_degraded_mode:
@@ -444,7 +485,11 @@ class SpeakerDiarizationSession:
                             raise
                     else:
                         diarized, voice_event = self._record_segment_with_embedding(
-                            segment, embedding, degraded=False
+                            segment,
+                            embedding,
+                            degraded=False,
+                            raw_duration_s=raw_duration_s,
+                            active_duration_s=active_duration_s,
                         )
 
         if status_event is not None:
@@ -458,10 +503,67 @@ class SpeakerDiarizationSession:
         await _invoke_async_callback(self._on_segment, diarized)
         return diarized
 
-    def _apply_enrollment(self, voice_id: str, name: str) -> VoiceRenamedEvent:
-        profile, previous_name = self._registry.enroll_voice(voice_id, name)
+    def resolve_voice_id(self, voice_id: str | None) -> str | None:
+        """Resolve a voice ID through any merge redirects to its canonical ID."""
+        if voice_id is None:
+            return None
+        return self._registry.resolve_voice_id(voice_id)
 
-        updated_sequences: list[int] = []
+    def _apply_enrollment(self, voice_id: str, name: str) -> VoiceRenamedEvent:
+        source_id = voice_id.strip()
+        cleaned_name = name.strip()
+        if not cleaned_name:
+            raise ValueError("name must be a non-empty string")
+
+        source_profile = self._registry.get_voice(source_id)
+        if source_profile is None:
+            from diarization.models import VoiceNotFoundError
+
+            raise VoiceNotFoundError(f"Voice '{source_id}' was not found in the registry.")
+
+        target_profile = self._registry.find_voice_by_name(
+            cleaned_name,
+            exclude_voice_id=source_id,
+        )
+        if target_profile is not None:
+            previous_name = source_profile.speaker_name
+            canonical_name = target_profile.display_name or cleaned_name
+            if target_profile.display_name is None:
+                self._registry.enroll_voice(target_profile.voice_id, canonical_name)
+            merged_profile = self._registry.merge_voices(source_id, target_profile.voice_id)
+
+            updated_sequences: list[int] = []
+            for idx, segment in enumerate(self._segments):
+                if segment.voice_id == source_id:
+                    self._segments[idx] = replace(
+                        segment,
+                        voice_id=merged_profile.voice_id,
+                        speaker_name=merged_profile.speaker_name,
+                        is_enrolled=True,
+                    )
+                    updated_sequences.append(segment.sequence)
+                elif segment.voice_id == merged_profile.voice_id and (
+                    segment.speaker_name != merged_profile.speaker_name or not segment.is_enrolled
+                ):
+                    self._segments[idx] = replace(
+                        segment,
+                        speaker_name=merged_profile.speaker_name,
+                        is_enrolled=True,
+                    )
+                    updated_sequences.append(segment.sequence)
+
+            return VoiceRenamedEvent(
+                voice_id=merged_profile.voice_id,
+                previous_name=previous_name,
+                new_name=merged_profile.speaker_name,
+                updated_segment_sequences=tuple(updated_sequences),
+                merged_from_voice_id=source_id,
+                merged_into_voice_id=merged_profile.voice_id,
+            )
+
+        profile, previous_name = self._registry.enroll_voice(source_id, cleaned_name)
+
+        updated_sequences = []
         for idx, segment in enumerate(self._segments):
             if segment.voice_id == profile.voice_id:
                 self._segments[idx] = replace(

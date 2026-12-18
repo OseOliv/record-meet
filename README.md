@@ -139,6 +139,11 @@ O arquivo `.env` já está listado no `.gitignore` e **nunca deve ser versionado
 | `DIARIZATION_MODEL` | `pyannote/speaker-diarization-3.1` | Pipeline de diarização do `pyannote.audio`. |
 | `DIARIZATION_EMBEDDING_MODEL` | *(vazio)* | Modelo opcional de embeddings avulso; vazio reutiliza o embedder interno do pipeline. |
 | `DIARIZATION_SIMILARITY_THRESHOLD` | `0.55` | Limiar de similaridade de cosseno (`0.0`–`1.0`, faixa típica `0.45`–`0.65`) para associar vozes. |
+| `DIARIZATION_MIN_NEW_VOICE_DURATION_S` | `1.5` | Duração mínima de fala ativa (em segundos) para permitir a criação de uma nova voz. |
+| `DIARIZATION_SHORT_SEGMENT_SIMILARITY_THRESHOLD` | `0.35` | Piso de similaridade (`0.0`–`1.0`) aplicado a segmentos curtos sem criar novas vozes. |
+| `DIARIZATION_NEW_VOICE_CONFIRMATION_COUNT` | `2` | Quantidade de trechos consistentes necessários para confirmar uma nova voz na zona intermediária de similaridade. |
+| `DIARIZATION_INSTANT_NEW_VOICE_SIMILARITY_THRESHOLD` | `0.25` | Limiar de similaridade (`0.0`–`1.0`) abaixo do qual um trecho longo claramente distinto cria nova voz imediatamente. |
+| `DIARIZATION_INSTANT_NEW_VOICE_DURATION_S` | `3.0` | Duração mínima de fala ativa (em segundos) para o atalho de criação imediata de nova voz distinta. |
 | `DATABASE_URL` | `postgresql://record_meet:CHANGE_ME_LOCAL_ONLY@127.0.0.1:5432/record_meet` | URL de conexão PostgreSQL. Aceita `postgresql://`, `postgres://` ou `postgresql+psycopg://`. |
 | `POSTGRES_USER` | `record_meet` | Usuário usado pelo [`docker-compose.yml`](docker-compose.yml). |
 | `POSTGRES_PASSWORD` | `CHANGE_ME_LOCAL_ONLY` | Senha obrigatória no `.env` para o container do [`docker-compose.yml`](docker-compose.yml). Troque por uma senha local própria. |
@@ -262,6 +267,7 @@ A interface web local é organizada em três abas: **Ao vivo**, **Reuniões** e 
 
 - Conforme novos falantes são identificados, eles aparecem no painel **Vozes detectadas** com destaque **"Quem é este?"**.
 - Informe o nome do participante e confirme: todas as falas já registradas para aquela voz na reunião são atualizadas **retroativamente** na hora (e persistidas no PostgreSQL).
+- **Mesclagem automática de vozes duplicadas:** caso a mesma pessoa tenha sido dividida em duas vozes (ex.: `Voz 1` e `Voz 2`), basta renomear ambas com o mesmo nome na mesma reunião — os perfis, contadores, centroide e falas são unificados automaticamente em memória, no PostgreSQL e na interface web.
 - **Dica prática (15–30 s iniciais):** permitir que cada participante fale cerca de **15 a 30 segundos** de forma limpa e sem interrupções no começo da reunião ajuda o pipeline de embeddings a estabilizar a assinatura vocal e reduz trocas de falante no restante da chamada.
 
 ### 3. Calibrar o threshold de similaridade (`DIARIZATION_SIMILARITY_THRESHOLD`)
