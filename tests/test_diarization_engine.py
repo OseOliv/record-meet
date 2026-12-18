@@ -421,9 +421,9 @@ class TestPyannoteDiarizerInference:
 
         assert diarizer.extract_embedding(np.array([], dtype=np.float32)) is None
         # Shorter than min_embedding_duration_s (0.2s < 0.4s)
-        assert diarizer.extract_embedding(np.zeros(3200, dtype=np.float32)) is None
+        assert diarizer.extract_embedding(np.ones(3200, dtype=np.float32)) is None
         # Longer than 0.4s (6400 samples) but shorter than extractor.min_num_samples (8000)
-        assert diarizer.extract_embedding(np.zeros(6400, dtype=np.float32)) is None
+        assert diarizer.extract_embedding(np.ones(6400, dtype=np.float32)) is None
 
         emb = diarizer.extract_embedding(np.ones(16000, dtype=np.float32))
         assert emb is not None
@@ -455,6 +455,63 @@ class TestPyannoteDiarizerInference:
         assert np.allclose(emb_inf, np.array([0.6, 0.8], dtype=np.float32))
         assert len(inference_extractor.calls) == 1
         assert isinstance(inference_extractor.calls[0], dict)
+
+    def test_extract_embedding_trims_edge_silence_rejects_silence_and_logs_debug(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        extractor = _FakeEmbeddingExtractor(
+            vector=np.array([3.0, 4.0], dtype=np.float32),
+            min_num_samples=400,
+        )
+        secret = "hf_debug_log_secret_token"
+        diarizer = PyannoteDiarizer(
+            DiarizationConfig(device="cpu", hf_token=secret, min_embedding_duration_s=0.4),
+            pipeline_factory=lambda *_a, **_kw: _FakePipeline(embedding=extractor),
+        )
+
+        # Pure silence is skipped without invoking the extractor
+        with caplog.at_level(logging.DEBUG, logger="diarization.engine"):
+            assert diarizer.extract_embedding(np.zeros(32000, dtype=np.float32)) is None
+        assert len(extractor.calls) == 0
+        assert "reason=silence_only" in caplog.text
+        assert secret not in caplog.text
+
+        # Long segment (2.0s) with only 0.2s of active speech is skipped after trim
+        caplog.clear()
+        short_active = np.concatenate(
+            [
+                np.zeros(14400, dtype=np.float32),
+                np.full(3200, 0.2, dtype=np.float32),
+                np.zeros(14400, dtype=np.float32),
+            ]
+        )
+        with caplog.at_level(logging.DEBUG, logger="diarization.engine"):
+            assert diarizer.extract_embedding(short_active) is None
+        assert len(extractor.calls) == 0
+        assert "reason=active_below_min_duration" in caplog.text
+
+        # Segment with 0.5s leading and 0.5s trailing silence around 1.0s speech is trimmed
+        caplog.clear()
+        padded_speech = np.concatenate(
+            [
+                np.zeros(8000, dtype=np.float32),
+                np.full(16000, 0.25, dtype=np.float32),
+                np.zeros(8000, dtype=np.float32),
+            ]
+        )
+        with caplog.at_level(logging.DEBUG, logger="diarization.engine"):
+            emb = diarizer.extract_embedding(padded_speech)
+        assert emb is not None
+        assert len(extractor.calls) == 1
+        trimmed_tensor = extractor.calls[0]
+        assert isinstance(trimmed_tensor, torch.Tensor)
+        # 16000 active samples + 1 pad frame (320 samples) on each side = 16640 samples
+        assert trimmed_tensor.shape == (1, 1, 16640)
+        assert "raw_duration_s=2.000" in caplog.text
+        assert "active_duration_s=1.040" in caplog.text
+        assert "embedding_dim=2" in caplog.text
+        assert secret not in caplog.text
 
     def test_extract_embedding_validation_and_error_wrapping(self) -> None:
         bad_extractor = _FakeEmbeddingExtractor(vector=np.array([1.0, float("nan")]))

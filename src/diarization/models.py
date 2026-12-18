@@ -12,7 +12,7 @@ import numpy as np
 from pydantic import SecretStr
 
 from audio.processing import TARGET_SAMPLE_RATE
-from config import DeviceType
+from config import DEFAULT_DIARIZATION_SIMILARITY_THRESHOLD, DeviceType
 from transcription.models import TranscribedSegment, format_timestamp_mmss
 
 if TYPE_CHECKING:
@@ -117,8 +117,10 @@ class DiarizationConfig:
     pipeline_model: str = DEFAULT_DIARIZATION_MODEL
     embedding_model: str | None = None
     hf_token: SecretStr | None = None
-    similarity_threshold: float = 0.75
+    similarity_threshold: float = DEFAULT_DIARIZATION_SIMILARITY_THRESHOLD
     min_embedding_duration_s: float = 0.4
+    min_new_voice_duration_s: float = 1.5
+    short_segment_similarity_threshold: float = 0.35
     sample_rate: int = TARGET_SAMPLE_RATE
     voice_label_prefix: str = "Voz"
     unknown_speaker_label: str = "Desconhecido"
@@ -163,6 +165,22 @@ class DiarizationConfig:
         if self.min_embedding_duration_s < 0.0:
             raise ValueError(
                 f"min_embedding_duration_s must be >= 0.0, got {self.min_embedding_duration_s}"
+            )
+
+        _require_finite(self.min_new_voice_duration_s, "min_new_voice_duration_s")
+        if self.min_new_voice_duration_s < 0.0:
+            raise ValueError(
+                f"min_new_voice_duration_s must be >= 0.0, got {self.min_new_voice_duration_s}"
+            )
+
+        _require_finite(
+            self.short_segment_similarity_threshold,
+            "short_segment_similarity_threshold",
+        )
+        if not (0.0 <= self.short_segment_similarity_threshold <= 1.0):
+            raise ValueError(
+                "short_segment_similarity_threshold must be between 0.0 and 1.0, "
+                f"got {self.short_segment_similarity_threshold}"
             )
 
         _require_int(self.sample_rate, "sample_rate", minimum=1)
@@ -304,6 +322,7 @@ class VoiceMatchResult:
     is_new_voice: bool
     is_enrolled: bool
     sample_count: int
+    centroid_updated: bool = True
 
     def __post_init__(self) -> None:
         normalized_id = _require_non_empty_str(self.voice_id, "voice_id")

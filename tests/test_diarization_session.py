@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -326,3 +327,108 @@ class TestAsyncStreamAndCancellation:
             "voice_renamed:Ana:1",
             "segment:0",
         ]
+
+
+class TestVoiceStabilityAndDiagnosticLogs:
+    def test_single_speaker_with_moderate_variation_and_short_interjections_stays_voz_1(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        base = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        # Moderate variations (~0.60 - 0.68 cosine similarity against base/centroid)
+        var_68 = np.array([0.68, float(np.sqrt(1.0 - 0.68**2)), 0.0], dtype=np.float32)
+        var_65 = np.array([0.65, 0.0, float(np.sqrt(1.0 - 0.65**2))], dtype=np.float32)
+        # Noisy short interjection (< 1.5s) with low similarity (~0.25)
+        noisy_short = np.array([0.25, float(np.sqrt(1.0 - 0.25**2)), 0.0], dtype=np.float32)
+
+        mapping = {
+            1: base,
+            2: var_68,
+            3: var_65,
+            4: noisy_short,
+        }
+        detected: list[VoiceDetectedEvent] = []
+        session = SpeakerDiarizationSession(
+            diarizer=_make_diarizer(mapping),
+            on_voice_detected=detected.append,
+        )
+
+        with caplog.at_level(logging.DEBUG, logger="diarization.session"):
+            s0 = session.process_segment_sync(
+                _make_segment(0, 0.0, 2.5, "Olá pessoal", speaker_code=1)
+            )
+            centroid_after_s0 = session.registry.get_voice("Voz 1").centroid.copy()  # type: ignore[union-attr]
+
+            # Short interjection must not create Voz 2 nor drift the centroid
+            s1 = session.process_segment_sync(
+                _make_segment(1, 3.0, 3.8, "É isso", speaker_code=4, duration_samples=12800)
+            )
+            centroid_after_short = session.registry.get_voice("Voz 1").centroid.copy()  # type: ignore[union-attr]
+            assert np.allclose(centroid_after_short, centroid_after_s0)
+
+            s2 = session.process_segment_sync(
+                _make_segment(2, 5.0, 7.5, "Continuando o assunto", speaker_code=2)
+            )
+            s3 = session.process_segment_sync(
+                _make_segment(3, 9.0, 11.5, "Fechando o ponto", speaker_code=3)
+            )
+
+        assert [s.voice_id for s in (s0, s1, s2, s3)] == ["Voz 1", "Voz 1", "Voz 1", "Voz 1"]
+        assert len(detected) == 1
+        assert detected[0].voice_id == "Voz 1"
+        assert len(session.voices) == 1
+        assert session.voices[0].sample_count == 3
+
+        assert "similarity=" in caplog.text
+        assert "duration_s=" in caplog.text
+        assert "voice_id=Voz 1" in caplog.text
+        assert "is_new_voice=True" in caplog.text
+        assert "is_new_voice=False" in caplog.text
+        assert "centroid_updated=False" in caplog.text
+
+    def test_two_distinct_speakers_alternating_are_separated_cleanly(self) -> None:
+        mapping = {
+            1: np.array([1.0, 0.0, 0.0], dtype=np.float32),
+            2: np.array([0.0, 1.0, 0.0], dtype=np.float32),
+        }
+        detected: list[VoiceDetectedEvent] = []
+        session = SpeakerDiarizationSession(
+            diarizer=_make_diarizer(mapping),
+            on_voice_detected=detected.append,
+        )
+
+        s0 = session.process_segment_sync(_make_segment(0, 0.0, 2.0, "Bom dia", speaker_code=1))
+        s1 = session.process_segment_sync(_make_segment(1, 2.5, 4.5, "Bom dia!", speaker_code=2))
+        s2 = session.process_segment_sync(
+            _make_segment(2, 5.0, 7.0, "Vamos começar", speaker_code=1)
+        )
+        s3 = session.process_segment_sync(_make_segment(3, 7.5, 9.5, "Com certeza", speaker_code=2))
+
+        assert [s.voice_id for s in (s0, s1, s2, s3)] == ["Voz 1", "Voz 2", "Voz 1", "Voz 2"]
+        assert [ev.voice_id for ev in detected] == ["Voz 1", "Voz 2"]
+
+    def test_short_segment_on_empty_registry_emits_unknown_without_voice_event(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        mapping = {1: np.array([1.0, 0.0], dtype=np.float32)}
+        detected: list[VoiceDetectedEvent] = []
+        session = SpeakerDiarizationSession(
+            diarizer=_make_diarizer(mapping),
+            on_voice_detected=detected.append,
+        )
+
+        with caplog.at_level(logging.DEBUG, logger="diarization.session"):
+            seg = session.process_segment_sync(
+                _make_segment(0, 0.0, 0.9, "Alô?", speaker_code=1, duration_samples=14400)
+            )
+
+        assert seg.voice_id is None
+        assert seg.speaker_name == "Desconhecido"
+        assert seg.similarity is None
+        assert seg.is_new_voice is False
+        assert seg.degraded is False
+        assert detected == []
+        assert len(session.voices) == 0
+        assert "voice_id=None" in caplog.text
+        assert "duration_s=0.900" in caplog.text

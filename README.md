@@ -138,7 +138,7 @@ O arquivo `.env` já está listado no `.gitignore` e **nunca deve ser versionado
 | `HF_TOKEN` | *(vazio)* | Token de leitura (*Read*) do Hugging Face para diarização com `pyannote.audio`. |
 | `DIARIZATION_MODEL` | `pyannote/speaker-diarization-3.1` | Pipeline de diarização do `pyannote.audio`. |
 | `DIARIZATION_EMBEDDING_MODEL` | *(vazio)* | Modelo opcional de embeddings avulso; vazio reutiliza o embedder interno do pipeline. |
-| `DIARIZATION_SIMILARITY_THRESHOLD` | `0.75` | Limiar de similaridade de cosseno (`0.0`–`1.0`, faixa típica `0.70`–`0.80`) para associar vozes. |
+| `DIARIZATION_SIMILARITY_THRESHOLD` | `0.55` | Limiar de similaridade de cosseno (`0.0`–`1.0`, faixa típica `0.45`–`0.65`) para associar vozes. |
 | `DATABASE_URL` | `postgresql://record_meet:CHANGE_ME_LOCAL_ONLY@127.0.0.1:5432/record_meet` | URL de conexão PostgreSQL. Aceita `postgresql://`, `postgres://` ou `postgresql+psycopg://`. |
 | `POSTGRES_USER` | `record_meet` | Usuário usado pelo [`docker-compose.yml`](docker-compose.yml). |
 | `POSTGRES_PASSWORD` | `CHANGE_ME_LOCAL_ONLY` | Senha obrigatória no `.env` para o container do [`docker-compose.yml`](docker-compose.yml). Troque por uma senha local própria. |
@@ -266,10 +266,11 @@ A interface web local é organizada em três abas: **Ao vivo**, **Reuniões** e 
 
 ### 3. Calibrar o threshold de similaridade (`DIARIZATION_SIMILARITY_THRESHOLD`)
 
-O matching incremental de vozes usa **similaridade de cosseno** (intervalo válido `0.0`–`1.0`, padrão **`0.75`**, faixa recomendada **`0.70`–`0.80`**):
+O matching incremental de vozes usa **similaridade de cosseno** (intervalo válido `0.0`–`1.0`, padrão **`0.55`**, faixa recomendada **`0.45`–`0.65`**):
 
-- **Suba o valor** (ex.: `0.78`–`0.80`) se duas pessoas com vozes parecidas estiverem sendo agrupadas como o mesmo falante.
-- **Baixe o valor** (ex.: `0.70`–`0.73`) se a mesma pessoa estiver sendo dividida em vários perfis de voz diferentes ao longo da reunião.
+- **Suba o valor** (ex.: `0.60`–`0.65`) se duas pessoas com vozes parecidas estiverem sendo agrupadas como o mesmo falante.
+- **Baixe o valor** (ex.: `0.45`–`0.50`) se a mesma pessoa estiver sendo dividida em vários perfis de voz diferentes ao longo da reunião.
+- **Calibração via logs `DEBUG`:** ao executar com nível de log `DEBUG` nos módulos `diarization`, cada segmento registra a similaridade calculada, a duração ativa, o `voice_id` atribuído e se houve criação de nova voz ou atualização do centroide, facilitando o ajuste fino do limiar para o seu ambiente.
 
 > **Nota:** as variáveis do `.env` (incluindo `DIARIZATION_SIMILARITY_THRESHOLD`) são carregadas na inicialização; após alterar o valor, reinicie o servidor (`uv run record-meet`) para aplicar o novo limiar.
 

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from config import Settings
+from config import DEFAULT_DIARIZATION_SIMILARITY_THRESHOLD, Settings
 
 
 def _make_settings(**kwargs: object) -> Settings:
@@ -29,7 +29,8 @@ def test_cuda_defaults() -> None:
     assert settings.has_hf_token is False
     assert settings.diarization_model == "pyannote/speaker-diarization-3.1"
     assert settings.diarization_embedding_model is None
-    assert settings.diarization_similarity_threshold == 0.75
+    assert settings.diarization_similarity_threshold == DEFAULT_DIARIZATION_SIMILARITY_THRESHOLD
+    assert settings.diarization_similarity_threshold == 0.55
 
 
 def test_cpu_defaults() -> None:

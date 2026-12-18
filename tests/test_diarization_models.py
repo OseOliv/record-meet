@@ -60,11 +60,19 @@ class TestDiarizationConfig:
         assert cfg.pipeline_model == DEFAULT_DIARIZATION_MODEL
         assert cfg.embedding_model == "pyannote/wespeaker-voxceleb-resnet34-LM"
         assert cfg.similarity_threshold == 0.78
+        assert cfg.min_new_voice_duration_s == 1.5
+        assert cfg.short_segment_similarity_threshold == 0.35
         assert cfg.has_hf_token is True
         assert cfg.get_hf_token() == secret
         assert cfg.cache_dir == tmp_path
         assert secret not in repr(cfg)
         assert secret not in str(cfg)
+
+    def test_default_thresholds_and_short_segment_guard_values(self) -> None:
+        cfg = DiarizationConfig()
+        assert cfg.similarity_threshold == 0.55
+        assert cfg.min_new_voice_duration_s == 1.5
+        assert cfg.short_segment_similarity_threshold == 0.35
 
     def test_hf_token_normalization_and_masking(self) -> None:
         assert DiarizationConfig(hf_token="   ").hf_token is None
@@ -92,6 +100,15 @@ class TestDiarizationConfig:
             {"min_embedding_duration_s": -0.5},
             {"min_embedding_duration_s": float("nan")},
             {"min_embedding_duration_s": False},
+            {"min_new_voice_duration_s": -0.1},
+            {"min_new_voice_duration_s": float("nan")},
+            {"min_new_voice_duration_s": float("inf")},
+            {"min_new_voice_duration_s": True},
+            {"short_segment_similarity_threshold": -0.1},
+            {"short_segment_similarity_threshold": 1.1},
+            {"short_segment_similarity_threshold": float("nan")},
+            {"short_segment_similarity_threshold": float("inf")},
+            {"short_segment_similarity_threshold": False},
             {"sample_rate": 0},
             {"sample_rate": True},
             {"hf_token": 12345},
@@ -196,6 +213,18 @@ class TestVoiceProfileAndMatchResult:
             sample_count=2,
         )
         assert match.similarity == pytest.approx(0.88)
+        assert match.centroid_updated is True
+
+        short_match = VoiceMatchResult(
+            voice_id="Voz 1",
+            speaker_name="Voz 1",
+            similarity=0.45,
+            is_new_voice=False,
+            is_enrolled=False,
+            sample_count=2,
+            centroid_updated=False,
+        )
+        assert short_match.centroid_updated is False
 
         with pytest.raises(ValueError):
             VoiceMatchResult(

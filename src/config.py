@@ -15,6 +15,8 @@ DEVICE_DEFAULTS: dict[DeviceType, tuple[str, str]] = {
     "cpu": ("small", "int8"),
 }
 
+DEFAULT_DIARIZATION_SIMILARITY_THRESHOLD: float = 0.55
+
 
 class Settings(BaseSettings):
     """Runtime configuration for Record Meet."""
@@ -39,7 +41,11 @@ class Settings(BaseSettings):
     hf_token: SecretStr | None = None
     diarization_model: str = Field(default="pyannote/speaker-diarization-3.1", min_length=1)
     diarization_embedding_model: str | None = None
-    diarization_similarity_threshold: float = Field(default=0.75, ge=0.0, le=1.0)
+    diarization_similarity_threshold: float = Field(
+        default=DEFAULT_DIARIZATION_SIMILARITY_THRESHOLD,
+        ge=0.0,
+        le=1.0,
+    )
 
     @field_validator("device", mode="before")
     @classmethod
