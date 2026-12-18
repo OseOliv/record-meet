@@ -459,3 +459,149 @@ test("canStartNewTranscription evaluates recording state, pending actions, DB av
   errorWithContent.liveSegments = [{ id: 2, texto: "Fala antes do erro" }];
   assert.equal(canStartNewTranscription(errorWithContent), true);
 });
+
+test("applyVoiceRename merges duplicate voices in live view, updates status.voices and is idempotent", () => {
+  const initial = createInitialState();
+  initial.liveMeetingId = 10;
+  initial.liveVoices = [
+    {
+      voice_id: "Voz 1",
+      display_name: "Ana",
+      speaker_name: "Ana",
+      is_enrolled: true,
+      sample_count: 2,
+      total_speech_s: 5.0,
+    },
+    {
+      voice_id: "Voz 2",
+      display_name: null,
+      speaker_name: "Voz 2",
+      is_enrolled: false,
+      sample_count: 1,
+      total_speech_s: 2.5,
+    },
+  ];
+  initial.status.voices = initial.liveVoices.map((v) => ({ ...v }));
+  initial.liveSegments = [
+    { id: 1, meeting_id: 10, t_ini: 1.0, voice_id: "Voz 1", speaker_name: "Ana", t_falante: "Ana", is_enrolled: true, texto: "Oi" },
+    { id: 2, meeting_id: 10, t_ini: 4.0, voice_id: "Voz 2", speaker_name: "Voz 2", t_falante: "Voz 2", is_enrolled: false, texto: "Tudo bem" },
+  ];
+
+  const payload = {
+    meetingId: 10,
+    voiceId: "Voz 1",
+    newName: "Ana",
+    mergedFromVoiceId: "Voz 2",
+    mergedIntoVoiceId: "Voz 1",
+    targetVoice: {
+      voice_id: "Voz 1",
+      display_name: "Ana",
+      speaker_name: "Ana",
+      is_enrolled: true,
+      sample_count: 3,
+      total_speech_s: 7.5,
+    },
+  };
+
+  const afterRest = applyVoiceRename(initial, payload);
+  assert.deepEqual(
+    afterRest.liveVoices.map((v) => v.voice_id),
+    ["Voz 1"],
+  );
+  assert.equal(afterRest.liveVoices[0].sample_count, 3);
+  assert.equal(afterRest.liveVoices[0].total_speech_s, 7.5);
+  assert.deepEqual(
+    afterRest.status.voices.map((v) => v.voice_id),
+    ["Voz 1"],
+  );
+  assert.equal(afterRest.liveSegments[1].voice_id, "Voz 1");
+  assert.equal(afterRest.liveSegments[1].speaker_name, "Ana");
+  assert.equal(afterRest.liveSegments[1].t_falante, "Ana");
+  assert.equal(afterRest.liveSegments[1].is_enrolled, true);
+
+  // Applying the same event again (WS broadcast after REST) is idempotent
+  const afterWs = applyVoiceRename(afterRest, payload);
+  assert.equal(afterWs.liveVoices.length, 1);
+  assert.equal(afterWs.liveVoices[0].sample_count, 3);
+  assert.equal(afterWs.liveVoices[0].total_speech_s, 7.5);
+
+  // Fallback sum without targetVoice is also idempotent on repeated application
+  const withoutServerTarget = applyVoiceRename(initial, {
+    meetingId: 10,
+    voiceId: "Voz 1",
+    newName: "Ana",
+    mergedFromVoiceId: "Voz 2",
+    mergedIntoVoiceId: "Voz 1",
+  });
+  assert.equal(withoutServerTarget.liveVoices[0].sample_count, 3);
+  assert.equal(withoutServerTarget.liveVoices[0].total_speech_s, 7.5);
+  const repeatedWithoutServerTarget = applyVoiceRename(withoutServerTarget, {
+    meetingId: 10,
+    voiceId: "Voz 1",
+    newName: "Ana",
+    mergedFromVoiceId: "Voz 2",
+    mergedIntoVoiceId: "Voz 1",
+  });
+  assert.equal(repeatedWithoutServerTarget.liveVoices[0].sample_count, 3);
+  assert.equal(repeatedWithoutServerTarget.liveVoices[0].total_speech_s, 7.5);
+});
+
+test("applyVoiceRename merges historical meeting voices without affecting live tab", () => {
+  const initial = createInitialState();
+  initial.liveMeetingId = 99;
+  initial.liveVoices = [
+    { voice_id: "Voz 1", display_name: null, speaker_name: "Voz 1", is_enrolled: false, sample_count: 1, total_speech_s: 2.0 },
+    { voice_id: "Voz 2", display_name: null, speaker_name: "Voz 2", is_enrolled: false, sample_count: 1, total_speech_s: 2.0 },
+  ];
+  initial.liveSegments = [
+    { id: 100, meeting_id: 99, t_ini: 1.0, voice_id: "Voz 2", speaker_name: "Voz 2", t_falante: "Voz 2", texto: "Ao vivo" },
+  ];
+  initial.meetings = [
+    {
+      id: 5,
+      titulo: "Histórica",
+      voices: [
+        { voice_id: "Voz 1", display_name: "Carlos", speaker_name: "Carlos", is_enrolled: true, sample_count: 2, total_speech_s: 4.0 },
+        { voice_id: "Voz 2", display_name: null, speaker_name: "Voz 2", is_enrolled: false, sample_count: 1, total_speech_s: 2.0 },
+      ],
+    },
+  ];
+  initial.selectedMeetingDetail = {
+    id: 5,
+    titulo: "Histórica",
+    voices: initial.meetings[0].voices.map((v) => ({ ...v })),
+    segments: [
+      { id: 1, meeting_id: 5, t_ini: 1.0, voice_id: "Voz 1", speaker_name: "Carlos", t_falante: "Carlos", texto: "A" },
+      { id: 2, meeting_id: 5, t_ini: 3.0, voice_id: "Voz 2", speaker_name: "Voz 2", t_falante: "Voz 2", texto: "B" },
+    ],
+  };
+
+  const next = applyVoiceRename(initial, {
+    meetingId: 5,
+    voiceId: "Voz 1",
+    newName: "Carlos",
+    mergedFromVoiceId: "Voz 2",
+    mergedIntoVoiceId: "Voz 1",
+  });
+
+  // Historical detail and meetings list are merged
+  assert.deepEqual(
+    next.selectedMeetingDetail.voices.map((v) => v.voice_id),
+    ["Voz 1"],
+  );
+  assert.equal(next.selectedMeetingDetail.voices[0].sample_count, 3);
+  assert.equal(next.selectedMeetingDetail.segments[1].voice_id, "Voz 1");
+  assert.equal(next.selectedMeetingDetail.segments[1].speaker_name, "Carlos");
+  assert.deepEqual(
+    next.meetings[0].voices.map((v) => v.voice_id),
+    ["Voz 1"],
+  );
+
+  // Live meeting 99 is completely untouched
+  assert.deepEqual(
+    next.liveVoices.map((v) => v.voice_id),
+    ["Voz 1", "Voz 2"],
+  );
+  assert.equal(next.liveSegments[0].voice_id, "Voz 2");
+  assert.equal(next.liveSegments[0].speaker_name, "Voz 2");
+});

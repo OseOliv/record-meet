@@ -7,7 +7,15 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from config import DEFAULT_DIARIZATION_SIMILARITY_THRESHOLD, Settings
+from config import (
+    DEFAULT_DIARIZATION_INSTANT_NEW_VOICE_DURATION_S,
+    DEFAULT_DIARIZATION_INSTANT_NEW_VOICE_SIMILARITY_THRESHOLD,
+    DEFAULT_DIARIZATION_MIN_NEW_VOICE_DURATION_S,
+    DEFAULT_DIARIZATION_NEW_VOICE_CONFIRMATION_COUNT,
+    DEFAULT_DIARIZATION_SHORT_SEGMENT_SIMILARITY_THRESHOLD,
+    DEFAULT_DIARIZATION_SIMILARITY_THRESHOLD,
+    Settings,
+)
 
 
 def _make_settings(**kwargs: object) -> Settings:
@@ -31,6 +39,31 @@ def test_cuda_defaults() -> None:
     assert settings.diarization_embedding_model is None
     assert settings.diarization_similarity_threshold == DEFAULT_DIARIZATION_SIMILARITY_THRESHOLD
     assert settings.diarization_similarity_threshold == 0.55
+    assert (
+        settings.diarization_min_new_voice_duration_s
+        == DEFAULT_DIARIZATION_MIN_NEW_VOICE_DURATION_S
+    )
+    assert settings.diarization_min_new_voice_duration_s == 1.5
+    assert (
+        settings.diarization_short_segment_similarity_threshold
+        == DEFAULT_DIARIZATION_SHORT_SEGMENT_SIMILARITY_THRESHOLD
+    )
+    assert settings.diarization_short_segment_similarity_threshold == 0.35
+    assert (
+        settings.diarization_new_voice_confirmation_count
+        == DEFAULT_DIARIZATION_NEW_VOICE_CONFIRMATION_COUNT
+    )
+    assert settings.diarization_new_voice_confirmation_count == 2
+    assert (
+        settings.diarization_instant_new_voice_similarity_threshold
+        == DEFAULT_DIARIZATION_INSTANT_NEW_VOICE_SIMILARITY_THRESHOLD
+    )
+    assert settings.diarization_instant_new_voice_similarity_threshold == 0.25
+    assert (
+        settings.diarization_instant_new_voice_duration_s
+        == DEFAULT_DIARIZATION_INSTANT_NEW_VOICE_DURATION_S
+    )
+    assert settings.diarization_instant_new_voice_duration_s == 3.0
 
 
 def test_cpu_defaults() -> None:
@@ -179,10 +212,44 @@ def test_diarization_fields_in_public_summary() -> None:
     settings = _make_settings(
         diarization_model="pyannote/speaker-diarization-3.1",
         diarization_similarity_threshold=0.78,
+        diarization_min_new_voice_duration_s=1.8,
+        diarization_short_segment_similarity_threshold=0.40,
+        diarization_new_voice_confirmation_count=3,
+        diarization_instant_new_voice_similarity_threshold=0.20,
+        diarization_instant_new_voice_duration_s=3.5,
     )
     summary = settings.public_summary()
     assert summary["diarization_model"] == "pyannote/speaker-diarization-3.1"
     assert summary["diarization_similarity_threshold"] == "0.78"
+    assert summary["diarization_min_new_voice_duration_s"] == "1.80"
+    assert summary["diarization_short_segment_similarity_threshold"] == "0.40"
+    assert summary["diarization_new_voice_confirmation_count"] == "3"
+    assert summary["diarization_instant_new_voice_similarity_threshold"] == "0.20"
+    assert summary["diarization_instant_new_voice_duration_s"] == "3.50"
+
+
+@pytest.mark.parametrize(
+    ("field_name", "value"),
+    [
+        ("diarization_min_new_voice_duration_s", -0.1),
+        ("diarization_min_new_voice_duration_s", float("nan")),
+        ("diarization_min_new_voice_duration_s", float("inf")),
+        ("diarization_short_segment_similarity_threshold", -0.01),
+        ("diarization_short_segment_similarity_threshold", 1.01),
+        ("diarization_short_segment_similarity_threshold", float("nan")),
+        ("diarization_new_voice_confirmation_count", 0),
+        ("diarization_new_voice_confirmation_count", -1),
+        ("diarization_instant_new_voice_similarity_threshold", -0.01),
+        ("diarization_instant_new_voice_similarity_threshold", 1.01),
+        ("diarization_instant_new_voice_similarity_threshold", float("inf")),
+        ("diarization_instant_new_voice_duration_s", -0.5),
+        ("diarization_instant_new_voice_duration_s", float("nan")),
+        ("diarization_instant_new_voice_duration_s", float("inf")),
+    ],
+)
+def test_invalid_diarization_guard_settings_rejected(field_name: str, value: object) -> None:
+    with pytest.raises(ValidationError):
+        _make_settings(**{field_name: value})
 
 
 def test_mic_capture_defaults_validation_and_public_summary() -> None:

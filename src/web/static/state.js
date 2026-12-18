@@ -251,10 +251,51 @@ export function upsertVoice(voices, voicePayload) {
   return list;
 }
 
-function renameVoicesArray(voices, voiceId, trimmedName) {
+function renameVoicesArray(
+  voices,
+  voiceId,
+  trimmedName,
+  { mergedFromVoiceId = null, targetVoice = null } = {},
+) {
   if (!Array.isArray(voices)) {
     return [];
   }
+
+  const isMerge = Boolean(mergedFromVoiceId && mergedFromVoiceId !== voiceId);
+  if (isMerge) {
+    const sourceEntry = voices.find((v) => v.voice_id === mergedFromVoiceId) || null;
+    const targetEntry = voices.find((v) => v.voice_id === voiceId) || null;
+    const filtered = voices.filter((v) => v.voice_id !== mergedFromVoiceId);
+
+    const serverCount =
+      targetVoice && Number.isFinite(Number(targetVoice.sample_count))
+        ? Number(targetVoice.sample_count)
+        : null;
+    const serverSpeech =
+      targetVoice && Number.isFinite(Number(targetVoice.total_speech_s))
+        ? Number(targetVoice.total_speech_s)
+        : null;
+
+    const sampleCount =
+      serverCount !== null
+        ? serverCount
+        : Number(targetEntry?.sample_count ?? 0) + Number(sourceEntry?.sample_count ?? 0);
+    const totalSpeechS =
+      serverSpeech !== null
+        ? serverSpeech
+        : Number(targetEntry?.total_speech_s ?? 0) + Number(sourceEntry?.total_speech_s ?? 0);
+
+    return upsertVoice(filtered, {
+      ...(targetVoice && typeof targetVoice === "object" ? targetVoice : {}),
+      voice_id: voiceId,
+      display_name: trimmedName,
+      speaker_name: trimmedName,
+      is_enrolled: true,
+      sample_count: sampleCount,
+      total_speech_s: totalSpeechS,
+    });
+  }
+
   const hasVoice = voices.some((v) => v.voice_id === voiceId);
   const base = hasVoice
     ? voices
@@ -282,16 +323,28 @@ function renameVoicesArray(voices, voiceId, trimmedName) {
     .sort(compareVoices);
 }
 
-function renameSegmentsArray(segments, voiceId, trimmedName) {
+function renameSegmentsArray(
+  segments,
+  voiceId,
+  trimmedName,
+  { mergedFromVoiceId = null } = {},
+) {
   if (!Array.isArray(segments)) {
     return [];
   }
+  const hasMergeSource = Boolean(mergedFromVoiceId && mergedFromVoiceId !== voiceId);
   return segments.map((segment) => {
-    if (!segment || segment.voice_id !== voiceId) {
+    if (!segment) {
+      return segment;
+    }
+    const matchesTarget = segment.voice_id === voiceId;
+    const matchesSource = hasMergeSource && segment.voice_id === mergedFromVoiceId;
+    if (!matchesTarget && !matchesSource) {
       return segment;
     }
     return {
       ...segment,
+      voice_id: voiceId,
       speaker_name: trimmedName,
       t_falante: trimmedName,
       is_enrolled: true,
@@ -299,15 +352,42 @@ function renameSegmentsArray(segments, voiceId, trimmedName) {
   });
 }
 
-export function applyVoiceRename(state, { meetingId, voiceId, newName }) {
+export function applyVoiceRename(
+  state,
+  {
+    meetingId,
+    voiceId,
+    newName,
+    mergedFromVoiceId = null,
+    mergedIntoVoiceId = null,
+    targetVoice = null,
+  },
+) {
   if (!state || typeof state !== "object") {
     return state;
   }
-  const normalizedVoiceId = typeof voiceId === "string" ? voiceId.trim() : "";
+  const rawTargetId =
+    typeof mergedIntoVoiceId === "string" && mergedIntoVoiceId.trim()
+      ? mergedIntoVoiceId.trim()
+      : typeof voiceId === "string"
+        ? voiceId.trim()
+        : "";
   const trimmedName = typeof newName === "string" ? newName.trim() : "";
-  if (!normalizedVoiceId || !trimmedName) {
+  if (!rawTargetId || !trimmedName) {
     return state;
   }
+
+  const normalizedFromId =
+    typeof mergedFromVoiceId === "string" &&
+    mergedFromVoiceId.trim() &&
+    mergedFromVoiceId.trim() !== rawTargetId
+      ? mergedFromVoiceId.trim()
+      : null;
+
+  const mergeOptions = {
+    mergedFromVoiceId: normalizedFromId,
+    targetVoice: targetVoice && typeof targetVoice === "object" ? targetVoice : null,
+  };
 
   const nextState = { ...state };
   const hasMeetingId = meetingId !== undefined && meetingId !== null;
@@ -317,12 +397,24 @@ export function applyVoiceRename(state, { meetingId, voiceId, newName }) {
     : true;
 
   if (matchesLive) {
-    nextState.liveVoices = renameVoicesArray(state.liveVoices, normalizedVoiceId, trimmedName);
+    nextState.liveVoices = renameVoicesArray(
+      state.liveVoices,
+      rawTargetId,
+      trimmedName,
+      mergeOptions,
+    );
     nextState.liveSegments = renameSegmentsArray(
       state.liveSegments,
-      normalizedVoiceId,
+      rawTargetId,
       trimmedName,
+      mergeOptions,
     );
+    if (state.status && typeof state.status === "object" && Array.isArray(state.status.voices)) {
+      nextState.status = {
+        ...state.status,
+        voices: renameVoicesArray(state.status.voices, rawTargetId, trimmedName, mergeOptions),
+      };
+    }
   }
 
   if (
@@ -335,13 +427,15 @@ export function applyVoiceRename(state, { meetingId, voiceId, newName }) {
       ...state.selectedMeetingDetail,
       voices: renameVoicesArray(
         state.selectedMeetingDetail.voices,
-        normalizedVoiceId,
+        rawTargetId,
         trimmedName,
+        mergeOptions,
       ),
       segments: renameSegmentsArray(
         state.selectedMeetingDetail.segments,
-        normalizedVoiceId,
+        rawTargetId,
         trimmedName,
+        mergeOptions,
       ),
     };
   }
@@ -353,7 +447,7 @@ export function applyVoiceRename(state, { meetingId, voiceId, newName }) {
       }
       return {
         ...meeting,
-        voices: renameVoicesArray(meeting.voices, normalizedVoiceId, trimmedName),
+        voices: renameVoicesArray(meeting.voices, rawTargetId, trimmedName, mergeOptions),
       };
     });
   }

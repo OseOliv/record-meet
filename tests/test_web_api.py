@@ -413,3 +413,79 @@ def test_api_start_recording_with_capture_mic_and_export() -> None:
         assert md_resp.status_code == 200
         assert "[00:02] **Você**:" in md_resp.text
         assert "[00:05] **Voz 1**:" in md_resp.text
+
+
+def test_voice_rename_to_existing_name_merges_and_broadcasts_ws_event() -> None:
+    repo = InMemoryMeetingRepository()
+    meeting = repo.create_meeting(titulo="Merge API")
+    repo.upsert_voice(
+        meeting.id,
+        VoiceProfile(
+            voice_id="Voz 1",
+            display_name="Maria",
+            centroid=np.array([1.0, 0.0], dtype=np.float32),
+            sample_count=2,
+            total_speech_s=5.0,
+        ),
+    )
+    repo.upsert_voice(
+        meeting.id,
+        VoiceProfile(
+            voice_id="Voz 2",
+            display_name=None,
+            centroid=np.array([0.0, 1.0], dtype=np.float32),
+            sample_count=1,
+            total_speech_s=2.5,
+        ),
+    )
+    repo.add_diarized_segment(
+        meeting.id,
+        DiarizedSegment(
+            sequence=0,
+            t_ini=1.0,
+            t_fim=3.0,
+            text="Oi",
+            voice_id="Voz 1",
+            speaker_name="Maria",
+        ),
+    )
+    repo.add_diarized_segment(
+        meeting.id,
+        DiarizedSegment(
+            sequence=1,
+            t_ini=4.0,
+            t_fim=6.0,
+            text="Tudo bem",
+            voice_id="Voz 2",
+            speaker_name="Voz 2",
+        ),
+    )
+
+    client, _ = _build_test_client(repo=repo)
+    with client:
+        with client.websocket_connect("/ws") as ws:
+            _snapshot = ws.receive_json()
+            resp = client.patch(
+                f"/api/meetings/{meeting.id}/voices/Voz%202",
+                json={"name": "  maria "},
+            )
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["merged"] is True
+            assert body["voice_id"] == "Voz 1"
+            assert body["speaker_name"] == "Maria"
+            assert body["merged_from_voice_id"] == "Voz 2"
+            assert body["merged_into_voice_id"] == "Voz 1"
+            assert body["target_voice"]["sample_count"] == 3
+
+            ws_evt = ws.receive_json()
+            assert ws_evt["type"] == "voice_renamed"
+            assert ws_evt["merged"] is True
+            assert ws_evt["merged_from_voice_id"] == "Voz 2"
+            assert ws_evt["merged_into_voice_id"] == "Voz 1"
+            assert ws_evt["target_voice"]["voice_id"] == "Voz 1"
+
+        detail = client.get(f"/api/meetings/{meeting.id}").json()
+        assert [v["voice_id"] for v in detail["voices"]] == ["Voz 1"]
+        assert all(seg["voice_id"] == "Voz 1" for seg in detail["segments"])
+        assert all(seg["speaker_name"] == "Maria" for seg in detail["segments"])

@@ -186,6 +186,31 @@ def test_event_builders_produce_expected_contracts() -> None:
         "updated_count": 5,
     }
 
+    target_voice = VoiceResponse(
+        voice_id="Voz 1",
+        display_name="Ana",
+        speaker_name="Ana",
+        is_enrolled=True,
+        sample_count=4,
+        total_speech_s=10.5,
+    )
+    merged = build_voice_renamed_event(
+        meeting_id=7,
+        voice_id="Voz 1",
+        previous_name="Voz 2",
+        new_name="Ana",
+        updated_count=2,
+        merged=True,
+        merged_from_voice_id="Voz 2",
+        merged_into_voice_id="Voz 1",
+        target_voice=target_voice,
+    )
+    assert merged["merged"] is True
+    assert merged["merged_from_voice_id"] == "Voz 2"
+    assert merged["merged_into_voice_id"] == "Voz 1"
+    assert merged["target_voice"]["voice_id"] == "Voz 1"
+    assert merged["target_voice"]["sample_count"] == 4
+
     now = datetime(2026, 12, 17, 15, 0, tzinfo=UTC)
     old_sink = SinkInfoResponse.from_sink_info(
         AudioSinkInfo(node_id=1, serial="s1", node_name="sink.a", description="Speakers")
