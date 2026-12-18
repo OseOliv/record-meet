@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 
+from config import DEFAULT_DIARIZATION_SIMILARITY_THRESHOLD
 from diarization.models import (
     VoiceMatchResult,
     VoiceNotFoundError,
@@ -67,13 +68,18 @@ class _VoiceEntry:
         )
 
 
-def _validate_threshold(threshold: float) -> float:
-    _require_finite(threshold, "similarity_threshold")
+def _validate_threshold(threshold: float, name: str = "similarity_threshold") -> float:
+    _require_finite(threshold, name)
     if not (0.0 <= threshold <= 1.0):
-        raise ValueError(
-            f"similarity_threshold must be between 0.0 and 1.0, got {threshold}"
-        )
+        raise ValueError(f"{name} must be between 0.0 and 1.0, got {threshold}")
     return float(threshold)
+
+
+def _validate_non_negative(value: float, name: str) -> float:
+    _require_finite(value, name)
+    if value < 0.0:
+        raise ValueError(f"{name} must be >= 0.0, got {value}")
+    return float(value)
 
 
 class VoiceRegistry:
@@ -82,20 +88,39 @@ class VoiceRegistry:
     def __init__(
         self,
         *,
-        similarity_threshold: float = 0.75,
+        similarity_threshold: float = DEFAULT_DIARIZATION_SIMILARITY_THRESHOLD,
+        min_new_voice_duration_s: float = 1.5,
+        short_segment_similarity_threshold: float = 0.35,
         voice_label_prefix: str = "Voz",
     ) -> None:
         self._similarity_threshold = _validate_threshold(similarity_threshold)
+        self._min_new_voice_duration_s = _validate_non_negative(
+            min_new_voice_duration_s, "min_new_voice_duration_s"
+        )
+        self._short_segment_similarity_threshold = _validate_threshold(
+            short_segment_similarity_threshold, "short_segment_similarity_threshold"
+        )
         self._voice_label_prefix = _require_non_empty_str(
             voice_label_prefix, "voice_label_prefix"
         )
         self._entries: dict[str, _VoiceEntry] = {}
         self._next_index: int = 1
+        self._last_voice_id: str | None = None
 
     @property
     def similarity_threshold(self) -> float:
         """Current cosine similarity threshold required to match an existing voice."""
         return self._similarity_threshold
+
+    @property
+    def min_new_voice_duration_s(self) -> float:
+        """Minimum speech duration (s) required to create a new voice or update a centroid."""
+        return self._min_new_voice_duration_s
+
+    @property
+    def short_segment_similarity_threshold(self) -> float:
+        """Lower similarity floor used to match short segments without creating new voices."""
+        return self._short_segment_similarity_threshold
 
     @property
     def voice_label_prefix(self) -> str:
@@ -120,12 +145,19 @@ class VoiceRegistry:
         self,
         embedding: np.ndarray,
         *,
-        duration_s: float = 0.0,
-    ) -> VoiceMatchResult:
-        """Match an embedding to the closest voice or create a new sequential voice profile."""
-        _require_finite(duration_s, "duration_s")
-        if duration_s < 0.0:
-            raise ValueError(f"duration_s must be non-negative, got {duration_s}")
+        duration_s: float | None = None,
+    ) -> VoiceMatchResult | None:
+        """Match an embedding to the closest voice or create a new sequential voice profile.
+
+        Short segments (``duration_s < min_new_voice_duration_s``) never create new voices and
+        never update existing centroids, preventing spurious voice splits and centroid drift.
+        """
+        if duration_s is not None:
+            speech_s = _validate_non_negative(duration_s, "duration_s")
+            is_short = speech_s < self._min_new_voice_duration_s
+        else:
+            speech_s = 0.0
+            is_short = False
 
         unit = normalize_embedding(embedding)
 
@@ -142,18 +174,24 @@ class VoiceRegistry:
             and best_similarity is not None
             and best_similarity >= self._similarity_threshold
         ):
-            new_sum = best_entry.embedding_sum + unit.astype(np.float64)
-            sum_norm = float(np.linalg.norm(new_sum))
-            if math.isfinite(sum_norm) and sum_norm > 0.0:
-                best_entry.embedding_sum = new_sum
-                best_entry.centroid = (new_sum / sum_norm).astype(np.float32)
-            else:
-                # Guard against exact antipodal cancellation when threshold is configured near 0.
-                best_entry.embedding_sum = unit.astype(np.float64, copy=True)
-                best_entry.centroid = unit.copy()
+            if not is_short:
+                new_sum = best_entry.embedding_sum + unit.astype(np.float64)
+                sum_norm = float(np.linalg.norm(new_sum))
+                if math.isfinite(sum_norm) and sum_norm > 0.0:
+                    best_entry.embedding_sum = new_sum
+                    best_entry.centroid = (new_sum / sum_norm).astype(np.float32)
+                else:
+                    # Guard against antipodal cancellation when threshold is configured near 0.
+                    best_entry.embedding_sum = unit.astype(np.float64, copy=True)
+                    best_entry.centroid = unit.copy()
 
-            best_entry.sample_count += 1
-            best_entry.total_speech_s += float(duration_s)
+                best_entry.sample_count += 1
+                centroid_updated = True
+            else:
+                centroid_updated = False
+
+            best_entry.total_speech_s += speech_s
+            self._last_voice_id = best_entry.voice_id
             return VoiceMatchResult(
                 voice_id=best_entry.voice_id,
                 speaker_name=best_entry.speaker_name,
@@ -161,26 +199,98 @@ class VoiceRegistry:
                 is_new_voice=False,
                 is_enrolled=best_entry.is_enrolled,
                 sample_count=best_entry.sample_count,
+                centroid_updated=centroid_updated,
             )
 
-        voice_id = self._allocate_voice_id()
-        entry = _VoiceEntry(
-            voice_id=voice_id,
-            display_name=None,
-            embedding_sum=unit.astype(np.float64, copy=True),
-            centroid=unit.copy(),
-            sample_count=1,
-            total_speech_s=float(duration_s),
-        )
-        self._entries[voice_id] = entry
-        return VoiceMatchResult(
-            voice_id=entry.voice_id,
-            speaker_name=entry.speaker_name,
-            similarity=best_similarity,
-            is_new_voice=True,
-            is_enrolled=False,
-            sample_count=1,
-        )
+        if not is_short:
+            voice_id = self._allocate_voice_id()
+            entry = _VoiceEntry(
+                voice_id=voice_id,
+                display_name=None,
+                embedding_sum=unit.astype(np.float64, copy=True),
+                centroid=unit.copy(),
+                sample_count=1,
+                total_speech_s=speech_s,
+            )
+            self._entries[voice_id] = entry
+            self._last_voice_id = voice_id
+            return VoiceMatchResult(
+                voice_id=entry.voice_id,
+                speaker_name=entry.speaker_name,
+                similarity=best_similarity,
+                is_new_voice=True,
+                is_enrolled=False,
+                sample_count=1,
+                centroid_updated=True,
+            )
+
+        short_floor = min(self._short_segment_similarity_threshold, self._similarity_threshold)
+        if (
+            best_entry is not None
+            and best_similarity is not None
+            and best_similarity >= short_floor
+        ):
+            best_entry.total_speech_s += speech_s
+            self._last_voice_id = best_entry.voice_id
+            return VoiceMatchResult(
+                voice_id=best_entry.voice_id,
+                speaker_name=best_entry.speaker_name,
+                similarity=best_similarity,
+                is_new_voice=False,
+                is_enrolled=best_entry.is_enrolled,
+                sample_count=best_entry.sample_count,
+                centroid_updated=False,
+            )
+
+        if self._last_voice_id is not None and self._last_voice_id in self._entries:
+            last_entry = self._entries[self._last_voice_id]
+            last_similarity = cosine_similarity(unit, last_entry.centroid)
+            last_entry.total_speech_s += speech_s
+            return VoiceMatchResult(
+                voice_id=last_entry.voice_id,
+                speaker_name=last_entry.speaker_name,
+                similarity=last_similarity,
+                is_new_voice=False,
+                is_enrolled=last_entry.is_enrolled,
+                sample_count=last_entry.sample_count,
+                centroid_updated=False,
+            )
+
+        return None
+
+    def merge_voices(self, source_voice_id: str, target_voice_id: str) -> VoiceProfile:
+        """Merge ``source_voice_id`` into ``target_voice_id`` and remove the source entry."""
+        source_id = _require_non_empty_str(source_voice_id, "source_voice_id")
+        target_id = _require_non_empty_str(target_voice_id, "target_voice_id")
+        if source_id == target_id:
+            raise ValueError(f"Cannot merge voice '{source_id}' into itself.")
+
+        source = self._entries.get(source_id)
+        if source is None:
+            raise VoiceNotFoundError(f"Voice '{source_id}' was not found in the registry.")
+        target = self._entries.get(target_id)
+        if target is None:
+            raise VoiceNotFoundError(f"Voice '{target_id}' was not found in the registry.")
+
+        combined_sum = target.embedding_sum + source.embedding_sum
+        sum_norm = float(np.linalg.norm(combined_sum))
+        if math.isfinite(sum_norm) and sum_norm > 0.0:
+            target.embedding_sum = combined_sum
+            target.centroid = (combined_sum / sum_norm).astype(np.float32)
+        else:
+            dominant = source if source.sample_count > target.sample_count else target
+            target.embedding_sum = dominant.embedding_sum.copy()
+            target.centroid = dominant.centroid.copy()
+
+        target.sample_count += source.sample_count
+        target.total_speech_s += source.total_speech_s
+        if target.display_name is None and source.display_name is not None:
+            target.display_name = source.display_name
+
+        del self._entries[source_id]
+        if self._last_voice_id == source_id:
+            self._last_voice_id = target_id
+        return target.to_profile()
 
     def enroll_voice(self, voice_id: str, name: str) -> tuple[VoiceProfile, str]:
         """Associate a human-readable display name with an existing voice ID."""
@@ -230,6 +340,7 @@ class VoiceRegistry:
         if replace:
             self._entries.clear()
             self._next_index = 1
+            self._last_voice_id = None
 
         prefix_with_space = f"{self._voice_label_prefix} "
         for profile in parsed:
@@ -252,3 +363,4 @@ class VoiceRegistry:
         """Clear all registered voices and reset the sequential voice counter."""
         self._entries.clear()
         self._next_index = 1
+        self._last_voice_id = None

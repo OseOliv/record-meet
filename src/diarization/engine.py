@@ -202,6 +202,51 @@ def _to_numpy(value: Any) -> np.ndarray:
     return np.asarray(value)
 
 
+def _trim_edge_silence(
+    audio: np.ndarray,
+    sample_rate: int,
+    *,
+    frame_ms: float = 20.0,
+    abs_rms_floor: float = 1e-3,
+    rel_rms_ratio: float = 0.05,
+    pad_frames: int = 1,
+) -> np.ndarray:
+    """Trim leading and trailing low-energy silence frames from a 1D float32 audio segment."""
+    if audio.size == 0:
+        return np.empty((0,), dtype=np.float32)
+
+    frame_samples = max(1, int(round(sample_rate * frame_ms / 1000.0)))
+    if audio.size < frame_samples:
+        rms = float(np.sqrt(np.mean(np.square(audio.astype(np.float64)))))
+        if rms < abs_rms_floor:
+            return np.empty((0,), dtype=np.float32)
+        return audio
+
+    num_full = audio.size // frame_samples
+    frames = audio[: num_full * frame_samples].reshape(num_full, frame_samples)
+    frame_rms = np.sqrt(np.mean(np.square(frames.astype(np.float64)), axis=1))
+    remainder = audio.size % frame_samples
+    if remainder:
+        tail = audio[num_full * frame_samples :]
+        tail_rms = float(np.sqrt(np.mean(np.square(tail.astype(np.float64)))))
+        frame_rms = np.append(frame_rms, tail_rms)
+
+    peak_rms = float(np.max(frame_rms))
+    if peak_rms < abs_rms_floor:
+        return np.empty((0,), dtype=np.float32)
+
+    active_threshold = max(abs_rms_floor, peak_rms * rel_rms_ratio)
+    active_indices = np.flatnonzero(frame_rms >= active_threshold)
+    if active_indices.size == 0:
+        return np.empty((0,), dtype=np.float32)
+
+    first_frame = max(0, int(active_indices[0]) - pad_frames)
+    last_frame = min(int(frame_rms.size) - 1, int(active_indices[-1]) + pad_frames)
+    start_sample = first_frame * frame_samples
+    end_sample = min(audio.size, (last_frame + 1) * frame_samples)
+    return audio[start_sample:end_sample]
+
+
 class PyannoteDiarizer:
     """Local pyannote.audio diarization and speaker embedding extractor."""
 
@@ -461,10 +506,34 @@ class PyannoteDiarizer:
             expected_rate=self._config.sample_rate,
         )
         if arr.size == 0:
+            logger.debug(
+                "Skipping speaker embedding extraction (reason=empty_audio, "
+                "raw_duration_s=0.000, active_duration_s=0.000)"
+            )
             return None
 
-        duration_s = arr.size / sample_rate
-        if duration_s < self._config.min_embedding_duration_s:
+        raw_duration_s = arr.size / sample_rate
+        if raw_duration_s < self._config.min_embedding_duration_s:
+            logger.debug(
+                "Skipping speaker embedding extraction (reason=raw_below_min_duration, "
+                "raw_duration_s=%.3f, active_duration_s=0.000, min_embedding_duration_s=%.3f)",
+                raw_duration_s,
+                self._config.min_embedding_duration_s,
+            )
+            return None
+
+        trimmed = _trim_edge_silence(arr, sample_rate)
+        active_duration_s = trimmed.size / sample_rate
+        if trimmed.size == 0 or active_duration_s < self._config.min_embedding_duration_s:
+            reason = "silence_only" if trimmed.size == 0 else "active_below_min_duration"
+            logger.debug(
+                "Skipping speaker embedding extraction (reason=%s, "
+                "raw_duration_s=%.3f, active_duration_s=%.3f, min_embedding_duration_s=%.3f)",
+                reason,
+                raw_duration_s,
+                active_duration_s,
+                self._config.min_embedding_duration_s,
+            )
             return None
 
         if self._embedding_extractor is None:
@@ -475,13 +544,22 @@ class PyannoteDiarizer:
             isinstance(min_num_samples, int)
             and not isinstance(min_num_samples, bool)
             and min_num_samples > 0
-            and arr.size < min_num_samples
+            and trimmed.size < min_num_samples
         ):
+            logger.debug(
+                "Skipping speaker embedding extraction (reason=below_min_num_samples, "
+                "raw_duration_s=%.3f, active_duration_s=%.3f, active_samples=%d, "
+                "min_num_samples=%d)",
+                raw_duration_s,
+                active_duration_s,
+                trimmed.size,
+                min_num_samples,
+            )
             return None
 
         import torch
 
-        waveform_3d = torch.from_numpy(np.ascontiguousarray(arr, dtype=np.float32)).reshape(
+        waveform_3d = torch.from_numpy(np.ascontiguousarray(trimmed, dtype=np.float32)).reshape(
             1, 1, -1
         )
         audio_file = {"waveform": waveform_3d.squeeze(0), "sample_rate": sample_rate}
@@ -507,13 +585,22 @@ class PyannoteDiarizer:
             vector = _to_numpy(raw)
             if vector.ndim == 2 and vector.shape[0] == 1:
                 vector = vector[0]
-            return normalize_embedding(vector)
+            embedding = normalize_embedding(vector)
         except Exception as exc:
             token = self._config.get_hf_token()
             detail = _sanitize_error_text(str(exc), token)
             raise EmbeddingExtractionError(
                 f"Speaker embedding extractor returned invalid embedding: {detail}"
             ) from _safe_cause(exc, token)
+
+        logger.debug(
+            "Extracted speaker embedding (raw_duration_s=%.3f, active_duration_s=%.3f, "
+            "embedding_dim=%d)",
+            raw_duration_s,
+            active_duration_s,
+            embedding.shape[0],
+        )
+        return embedding
 
     def diarize_audio(
         self,

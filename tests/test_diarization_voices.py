@@ -79,7 +79,8 @@ class TestVoiceRegistry:
         assert m3.is_new_voice is True
         assert m3.similarity is not None and m3.similarity < 0.75
 
-        m4 = registry.identify_or_create(v3, duration_s=1.0)
+        m4 = registry.identify_or_create(v3, duration_s=1.5)
+        assert m4 is not None
         assert m4.voice_id == "Voz 3"
         assert m4.is_new_voice is True
         assert len(registry) == 3
@@ -132,7 +133,8 @@ class TestVoiceRegistry:
         assert np.allclose(enrolled.centroid, before.centroid)
 
         # Future match returns enrolled name
-        future_match = registry.identify_or_create(vec, duration_s=1.0)
+        future_match = registry.identify_or_create(vec, duration_s=2.0)
+        assert future_match is not None
         assert future_match.voice_id == "Voz 1"
         assert future_match.speaker_name == "Ana"
         assert future_match.is_enrolled is True
@@ -151,7 +153,7 @@ class TestVoiceRegistry:
     def test_export_load_profiles_and_avoid_id_collisions(self) -> None:
         source = VoiceRegistry(similarity_threshold=0.75)
         source.identify_or_create(np.array([1.0, 0.0, 0.0], dtype=np.float32), duration_s=2.0)
-        source.identify_or_create(np.array([0.0, 1.0, 0.0], dtype=np.float32), duration_s=1.0)
+        source.identify_or_create(np.array([0.0, 1.0, 0.0], dtype=np.float32), duration_s=2.0)
         source.identify_or_create(np.array([0.0, 0.0, 1.0], dtype=np.float32), duration_s=4.0)
         source.enroll_voice("Voz 1", "João")
 
@@ -173,4 +175,107 @@ class TestVoiceRegistry:
         target.reset()
         assert len(target) == 0
         first_after_reset = target.identify_or_create(np.array([1.0, 0.0, 0.0], dtype=np.float32))
+        assert first_after_reset is not None
         assert first_after_reset.voice_id == "Voz 1"
+
+    def test_short_segments_never_create_new_voices_or_drift_centroids(self) -> None:
+        registry = VoiceRegistry()
+        assert registry.similarity_threshold == 0.55
+        assert registry.min_new_voice_duration_s == 1.5
+        assert registry.short_segment_similarity_threshold == 0.35
+
+        v1 = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        v2 = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+
+        # Empty registry + short segment returns None without creating a spurious voice
+        assert registry.identify_or_create(v1, duration_s=0.8) is None
+        assert len(registry) == 0
+
+        # Establish Voz 1 and Voz 2 with full-length segments
+        m1 = registry.identify_or_create(v1, duration_s=2.0)
+        assert m1 is not None and m1.voice_id == "Voz 1" and m1.centroid_updated is True
+        m2 = registry.identify_or_create(v2, duration_s=2.5)
+        assert m2 is not None and m2.voice_id == "Voz 2" and m2.centroid_updated is True
+
+        v1_before = registry.get_voice("Voz 1")
+        v2_before = registry.get_voice("Voz 2")
+        assert v1_before is not None and v2_before is not None
+
+        # 1. Short segment above main threshold matches Voz 1 without updating centroid/sample_count
+        above_thresh = np.array([0.8, 0.6, 0.0], dtype=np.float32)  # cos(v1) = 0.8 >= 0.55
+        short_high = registry.identify_or_create(above_thresh, duration_s=0.9)
+        assert short_high is not None
+        assert short_high.voice_id == "Voz 1"
+        assert short_high.is_new_voice is False
+        assert short_high.centroid_updated is False
+        assert short_high.sample_count == 1
+        v1_after_high = registry.get_voice("Voz 1")
+        assert v1_after_high is not None
+        assert np.allclose(v1_after_high.centroid, v1_before.centroid)
+        assert v1_after_high.sample_count == 1
+        assert v1_after_high.total_speech_s == pytest.approx(2.9)
+
+        # 2. Short segment between floor (0.35) and threshold (0.55) matches closest voice (Voz 2)
+        mid_sim = np.array([0.0, 0.45, float(np.sqrt(1.0 - 0.45**2))], dtype=np.float32)
+        short_mid = registry.identify_or_create(mid_sim, duration_s=1.0)
+        assert short_mid is not None
+        assert short_mid.voice_id == "Voz 2"
+        assert short_mid.is_new_voice is False
+        assert short_mid.centroid_updated is False
+        assert short_mid.similarity == pytest.approx(0.45, abs=1e-4)
+        v2_after_mid = registry.get_voice("Voz 2")
+        assert v2_after_mid is not None
+        assert np.allclose(v2_after_mid.centroid, v2_before.centroid)
+        assert v2_after_mid.sample_count == 1
+        assert v2_after_mid.total_speech_s == pytest.approx(3.5)
+
+        # 3. Short segment below floor (< 0.35) falls back to last active voice (Voz 2)
+        orthogonal = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+        short_low = registry.identify_or_create(orthogonal, duration_s=0.7)
+        assert short_low is not None
+        assert short_low.voice_id == "Voz 2"
+        assert short_low.is_new_voice is False
+        assert short_low.centroid_updated is False
+        assert short_low.similarity == pytest.approx(0.0, abs=1e-4)
+        assert len(registry) == 2
+        v2_after_low = registry.get_voice("Voz 2")
+        assert v2_after_low is not None
+        assert np.allclose(v2_after_low.centroid, v2_before.centroid)
+        assert v2_after_low.sample_count == 1
+        assert v2_after_low.total_speech_s == pytest.approx(4.2)
+
+    def test_merge_voices_combines_profiles_redirects_last_voice_and_validates(self) -> None:
+        registry = VoiceRegistry(similarity_threshold=0.75)
+        v1 = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        v2 = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+
+        registry.identify_or_create(v1, duration_s=2.0)
+        registry.identify_or_create(v2, duration_s=3.0)
+        registry.enroll_voice("Voz 2", "Carlos")
+
+        # Merge Voz 2 (last active, enrolled) into Voz 1 (unnamed)
+        merged = registry.merge_voices("Voz 2", "Voz 1")
+        assert merged.voice_id == "Voz 1"
+        assert merged.display_name == "Carlos"
+        assert merged.sample_count == 2
+        assert merged.total_speech_s == pytest.approx(5.0)
+        expected = normalize_embedding(v1 + v2)
+        assert np.allclose(merged.centroid, expected, atol=1e-5)
+        assert registry.get_voice("Voz 2") is None
+        assert len(registry) == 1
+
+        # Last active voice was redirected from Voz 2 to Voz 1, so low-sim short segment hits Voz 1
+        short_fallback = registry.identify_or_create(
+            np.array([0.0, 0.0, 1.0], dtype=np.float32),
+            duration_s=0.6,
+        )
+        assert short_fallback is not None
+        assert short_fallback.voice_id == "Voz 1"
+        assert short_fallback.speaker_name == "Carlos"
+
+        with pytest.raises(ValueError, match="into itself"):
+            registry.merge_voices("Voz 1", "Voz 1")
+        with pytest.raises(VoiceNotFoundError):
+            registry.merge_voices("Voz 99", "Voz 1")
+        with pytest.raises(VoiceNotFoundError):
+            registry.merge_voices("Voz 1", "Voz 99")

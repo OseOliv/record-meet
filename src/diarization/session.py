@@ -5,7 +5,7 @@ Known limitations
 - Single-channel mixed meeting audio with overlapping speech (two or more participants
   talking simultaneously) degrades speaker embedding purity and diarization accuracy.
 - Acoustically similar voices (e.g. similar vocal timbre or microphone coloration) may be
-  merged or swapped; calibrate ``similarity_threshold`` (typically within 0.70-0.80)
+  merged or swapped; calibrate ``similarity_threshold`` (typically within 0.45-0.65)
   empirically for the target environment.
 """
 
@@ -107,6 +107,8 @@ class SpeakerDiarizationSession:
         self._diarizer = diarizer or PyannoteDiarizer(self._config)
         self._registry = registry or VoiceRegistry(
             similarity_threshold=self._config.similarity_threshold,
+            min_new_voice_duration_s=self._config.min_new_voice_duration_s,
+            short_segment_similarity_threshold=self._config.short_segment_similarity_threshold,
             voice_label_prefix=self._config.voice_label_prefix,
         )
         self._on_segment = on_segment
@@ -279,6 +281,7 @@ class SpeakerDiarizationSession:
         *,
         degraded: bool,
     ) -> tuple[DiarizedSegment, VoiceDetectedEvent | None]:
+        threshold = self._registry.similarity_threshold
         if degraded or embedding is None:
             diarized = DiarizedSegment.from_transcribed_segment(
                 segment,
@@ -290,9 +293,50 @@ class SpeakerDiarizationSession:
                 degraded=degraded,
             )
             self._segments.append(diarized)
+            logger.debug(
+                "Diarized segment (segment_sequence=%d, duration_s=%.3f, voice_id=%s, "
+                "speaker_name=%r, similarity=%s, threshold=%.3f, is_new_voice=%s, "
+                "centroid_updated=%s, degraded=%s)",
+                diarized.sequence,
+                diarized.duration_s,
+                None,
+                diarized.speaker_name,
+                None,
+                threshold,
+                False,
+                False,
+                degraded,
+            )
             return diarized, None
 
         match = self._registry.identify_or_create(embedding, duration_s=segment.duration_s)
+        if match is None:
+            diarized = DiarizedSegment.from_transcribed_segment(
+                segment,
+                voice_id=None,
+                speaker_name=self._config.unknown_speaker_label,
+                similarity=None,
+                is_new_voice=False,
+                is_enrolled=False,
+                degraded=False,
+            )
+            self._segments.append(diarized)
+            logger.debug(
+                "Diarized segment (segment_sequence=%d, duration_s=%.3f, voice_id=%s, "
+                "speaker_name=%r, similarity=%s, threshold=%.3f, is_new_voice=%s, "
+                "centroid_updated=%s, degraded=%s)",
+                diarized.sequence,
+                diarized.duration_s,
+                None,
+                diarized.speaker_name,
+                None,
+                threshold,
+                False,
+                False,
+                False,
+            )
+            return diarized, None
+
         diarized = DiarizedSegment.from_transcribed_segment(
             segment,
             voice_id=match.voice_id,
@@ -303,6 +347,21 @@ class SpeakerDiarizationSession:
             degraded=False,
         )
         self._segments.append(diarized)
+        similarity_str = f"{match.similarity:.4f}" if match.similarity is not None else "None"
+        logger.debug(
+            "Diarized segment (segment_sequence=%d, duration_s=%.3f, voice_id=%s, "
+            "speaker_name=%r, similarity=%s, threshold=%.3f, is_new_voice=%s, "
+            "centroid_updated=%s, degraded=%s)",
+            diarized.sequence,
+            diarized.duration_s,
+            diarized.voice_id,
+            diarized.speaker_name,
+            similarity_str,
+            threshold,
+            match.is_new_voice,
+            match.centroid_updated,
+            False,
+        )
 
         voice_event: VoiceDetectedEvent | None = None
         if match.is_new_voice:

@@ -286,7 +286,7 @@ class _FakeStreamingTranscriber:
         seg = TranscribedSegment(
             sequence=self._seq,
             t_ini=chunk.timestamp_s,
-            t_fim=chunk.timestamp_s + chunk.duration_s,
+            t_fim=chunk.timestamp_s + max(chunk.duration_s, 2.0),
             text=f"Fala {self._seq}",
             audio=np.ones(1600, dtype=np.float32) * (self._seq + 1),
         )
