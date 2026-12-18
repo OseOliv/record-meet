@@ -361,6 +361,56 @@ export function applyVoiceRename(state, { meetingId, voiceId, newName }) {
   return nextState;
 }
 
+export function resetLiveSession(state) {
+  if (!state || typeof state !== "object") {
+    return state;
+  }
+
+  const currentStatus =
+    state.status && typeof state.status === "object" ? state.status : {};
+
+  return {
+    ...state,
+    status: {
+      ...currentStatus,
+      elapsed_s: 0,
+      started_at: null,
+      active_meeting: null,
+      voices: [],
+    },
+    liveMeetingId: null,
+    liveMeetingTitle: "",
+    liveMeetingWavPath: null,
+    liveSegments: [],
+    liveVoices: [],
+  };
+}
+
+export function canStartNewTranscription(state, { recordingActionPending = false } = {}) {
+  if (!state || typeof state !== "object") {
+    return false;
+  }
+  if (recordingActionPending === true) {
+    return false;
+  }
+
+  const status = state.status;
+  if (status?.database_available === false) {
+    return false;
+  }
+  if (status?.state === "stopping") {
+    return false;
+  }
+  if (status?.state === "recording") {
+    return true;
+  }
+
+  const hasLiveMeeting = state.liveMeetingId !== null && state.liveMeetingId !== undefined;
+  const hasLiveSegments = Array.isArray(state.liveSegments) && state.liveSegments.length > 0;
+  const hasLiveVoices = Array.isArray(state.liveVoices) && state.liveVoices.length > 0;
+  return hasLiveMeeting || hasLiveSegments || hasLiveVoices;
+}
+
 export function shouldAutoScroll(scrollHeight, scrollTop, clientHeight, threshold = 48) {
   const height = Number(scrollHeight);
   const top = Number(scrollTop);

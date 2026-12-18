@@ -11,11 +11,13 @@ import {
 } from "./api.js";
 import {
   applyVoiceRename,
+  canStartNewTranscription,
   createInitialState,
   formatDeviceMode,
   formatElapsed,
   formatMeetingDate,
   mergeSegments,
+  resetLiveSession,
   shouldAutoScroll,
   upsertVoice,
 } from "./state.js";
@@ -36,6 +38,8 @@ const WS_LABELS = {
 
 let state = createInitialState();
 let recordingActionPending = false;
+let newTranscriptionPending = false;
+let dismissedLiveMeetingId = null;
 let saveWavInitialized = false;
 let captureMicInitialized = false;
 let autoScrollEnabled = true;
@@ -82,6 +86,7 @@ const dom = {
   captureMicToggle: document.getElementById("capture-mic-toggle"),
   btnRecord: document.getElementById("btn-record"),
   btnStop: document.getElementById("btn-stop"),
+  btnNewTranscription: document.getElementById("btn-new-transcription"),
   liveMeetingMeta: document.getElementById("live-meeting-meta"),
 
   liveSegmentCount: document.getElementById("live-segment-count"),
@@ -118,6 +123,38 @@ const dom = {
 
 function makeVoiceKey(scope, meetingId, voiceId) {
   return `${scope}:${meetingId ?? "none"}:${voiceId}`;
+}
+
+function clearLiveVoiceUiState() {
+  for (const key of Array.from(voiceDrafts.keys())) {
+    if (key.startsWith("live:")) {
+      voiceDrafts.delete(key);
+    }
+  }
+  for (const key of Array.from(editingVoiceKeys)) {
+    if (key.startsWith("live:")) {
+      editingVoiceKeys.delete(key);
+    }
+  }
+  for (const key of Array.from(savingVoiceKeys)) {
+    if (key.startsWith("live:")) {
+      savingVoiceKeys.delete(key);
+    }
+  }
+  for (const key of Array.from(voiceErrors.keys())) {
+    if (key.startsWith("live:")) {
+      voiceErrors.delete(key);
+    }
+  }
+}
+
+function isDismissedMeeting(meetingId) {
+  return (
+    dismissedLiveMeetingId !== null &&
+    meetingId !== null &&
+    meetingId !== undefined &&
+    Number(meetingId) === Number(dismissedLiveMeetingId)
+  );
 }
 
 function getErrorMessage(error, fallback = "Ocorreu um erro inesperado.") {
@@ -332,6 +369,11 @@ function renderControls() {
 
   dom.btnRecord.disabled = recordingActionPending || isRecording || isStopping || dbUnavailable;
   dom.btnStop.disabled = recordingActionPending || !isRecording;
+  dom.btnNewTranscription.disabled = !canStartNewTranscription(state, { recordingActionPending });
+  dom.btnNewTranscription.textContent = newTranscriptionPending
+    ? "Salvando..."
+    : "Nova transcrição";
+  dom.btnNewTranscription.setAttribute("aria-busy", String(newTranscriptionPending));
   dom.titleInput.disabled = isRecording || isStopping || recordingActionPending;
   dom.saveWavToggle.disabled = isRecording || isStopping || recordingActionPending;
   dom.captureMicToggle.disabled = isRecording || isStopping || recordingActionPending;
@@ -1166,11 +1208,14 @@ async function selectMeeting(meetingId) {
 }
 
 async function hydrateLiveMeetingFromApi(meetingId) {
-  if (!meetingId) {
+  if (!meetingId || isDismissedMeeting(meetingId)) {
     return;
   }
   try {
     const detail = await fetchMeetingDetail(meetingId);
+    if (isDismissedMeeting(meetingId) || isDismissedMeeting(detail?.id)) {
+      return;
+    }
     if (state.liveMeetingId !== null && Number(state.liveMeetingId) !== Number(meetingId)) {
       return;
     }
@@ -1198,9 +1243,22 @@ function applyStatusPayload(statusPayload) {
     return;
   }
 
+  const isStaleDismissedStatus =
+    Boolean(statusPayload.active_meeting) &&
+    isDismissedMeeting(statusPayload.active_meeting.id) &&
+    statusPayload.state !== "recording";
+
   state.status = {
     ...state.status,
     ...statusPayload,
+    ...(isStaleDismissedStatus
+      ? {
+          elapsed_s: state.status.elapsed_s,
+          started_at: state.status.started_at,
+          active_meeting: state.status.active_meeting,
+          voices: state.status.voices,
+        }
+      : {}),
   };
 
   if (!saveWavInitialized && typeof statusPayload.save_wav_default === "boolean") {
@@ -1212,18 +1270,20 @@ function applyStatusPayload(statusPayload) {
     captureMicInitialized = true;
   }
 
-  if (statusPayload.active_meeting) {
+  if (statusPayload.active_meeting && !isStaleDismissedStatus) {
     const active = statusPayload.active_meeting;
+    dismissedLiveMeetingId = null;
     if (state.liveMeetingId !== active.id) {
       state.liveMeetingId = active.id;
       state.liveSegments = [];
       state.liveVoices = [];
+      clearLiveVoiceUiState();
     }
     state.liveMeetingTitle = active.titulo || "";
     state.liveMeetingWavPath = active.wav_path || null;
   }
 
-  if (Array.isArray(statusPayload.voices) && state.status.state !== "idle") {
+  if (!isStaleDismissedStatus && Array.isArray(statusPayload.voices) && state.status.state !== "idle") {
     let voices = state.liveVoices;
     for (const v of statusPayload.voices) {
       voices = upsertVoice(voices, v);
@@ -1280,6 +1340,13 @@ function handleWebSocketMessage(payload) {
 
 function handleWsStatusEvent(event) {
   const prevState = state.status.state;
+  const isStaleDismissedStop =
+    event.event === "recording_stopped" && isDismissedMeeting(event.meeting_id);
+  const isStaleDismissedSnapshot =
+    event.event === "snapshot" &&
+    isDismissedMeeting(event.meeting_id) &&
+    event.state !== "recording";
+  const ignoreDismissedSessionFields = isStaleDismissedStop || isStaleDismissedSnapshot;
   let shouldRenderTranscript = false;
   state.status = {
     ...state.status,
@@ -1290,8 +1357,14 @@ function handleWsStatusEvent(event) {
       event.fell_back_to_cpu !== undefined ? event.fell_back_to_cpu : state.status.fell_back_to_cpu,
     whisper_model: event.whisper_model ?? state.status.whisper_model,
     diarization_status: event.diarization_status ?? state.status.diarization_status,
-    started_at: event.started_at !== undefined ? event.started_at : state.status.started_at,
-    elapsed_s: event.elapsed_s !== undefined ? event.elapsed_s : state.status.elapsed_s,
+    started_at:
+      !ignoreDismissedSessionFields && event.started_at !== undefined
+        ? event.started_at
+        : state.status.started_at,
+    elapsed_s:
+      !ignoreDismissedSessionFields && event.elapsed_s !== undefined
+        ? event.elapsed_s
+        : state.status.elapsed_s,
     capture_mic: event.capture_mic !== undefined ? event.capture_mic : state.status.capture_mic,
     mic_status: event.mic_status !== undefined ? event.mic_status : state.status.mic_status,
     sink: event.sink !== undefined ? event.sink : state.status.sink,
@@ -1299,10 +1372,12 @@ function handleWsStatusEvent(event) {
   };
 
   if (event.event === "recording_started" && event.meeting_id) {
+    dismissedLiveMeetingId = null;
     if (Number(state.liveMeetingId) !== Number(event.meeting_id)) {
       state.liveMeetingId = event.meeting_id;
       state.liveSegments = [];
       state.liveVoices = [];
+      clearLiveVoiceUiState();
       autoScrollEnabled = true;
       hasUnseenSegments = false;
       shouldRenderTranscript = true;
@@ -1310,21 +1385,29 @@ function handleWsStatusEvent(event) {
     state.liveMeetingTitle = event.meeting_title || "";
     state.liveMeetingWavPath = event.wav_path || null;
   } else if (event.event === "snapshot" && event.meeting_id) {
-    const changedMeeting = Number(state.liveMeetingId) !== Number(event.meeting_id);
-    state.liveMeetingId = event.meeting_id;
-    state.liveMeetingTitle = event.meeting_title || state.liveMeetingTitle;
-    state.liveMeetingWavPath = event.wav_path ?? state.liveMeetingWavPath;
-    if (changedMeeting) {
-      state.liveSegments = [];
-      state.liveVoices = [];
-      shouldRenderTranscript = true;
+    if (!isStaleDismissedSnapshot) {
+      dismissedLiveMeetingId = null;
+      const changedMeeting = Number(state.liveMeetingId) !== Number(event.meeting_id);
+      state.liveMeetingId = event.meeting_id;
+      state.liveMeetingTitle = event.meeting_title || state.liveMeetingTitle;
+      state.liveMeetingWavPath = event.wav_path ?? state.liveMeetingWavPath;
+      if (changedMeeting) {
+        state.liveSegments = [];
+        state.liveVoices = [];
+        clearLiveVoiceUiState();
+        shouldRenderTranscript = true;
+      }
+      void hydrateLiveMeetingFromApi(event.meeting_id);
     }
-    void hydrateLiveMeetingFromApi(event.meeting_id);
   } else if (event.event === "recording_stopped") {
-    if (event.wav_path) {
+    if (
+      event.wav_path &&
+      state.liveMeetingId !== null &&
+      (!event.meeting_id || Number(event.meeting_id) === Number(state.liveMeetingId))
+    ) {
       state.liveMeetingWavPath = event.wav_path;
     }
-    if (prevState !== "idle") {
+    if (prevState !== "idle" && !newTranscriptionPending) {
       void loadMeetingsList();
     }
   } else if (event.event === "sink_changed") {
@@ -1350,7 +1433,7 @@ function handleWsStatusEvent(event) {
     shouldRenderTranscript = true;
   }
 
-  if (Array.isArray(event.voices) && state.liveMeetingId !== null) {
+  if (!ignoreDismissedSessionFields && Array.isArray(event.voices) && state.liveMeetingId !== null) {
     let voices = state.liveVoices;
     for (const v of event.voices) {
       voices = upsertVoice(voices, v);
@@ -1368,6 +1451,10 @@ function handleWsStatusEvent(event) {
 }
 
 function handleWsSegmentEvent(event) {
+  if (isDismissedMeeting(event.meeting_id)) {
+    return;
+  }
+
   if (state.liveMeetingId === null && event.meeting_id) {
     state.liveMeetingId = event.meeting_id;
   }
@@ -1395,7 +1482,7 @@ function handleWsSegmentEvent(event) {
 }
 
 function handleWsVoiceDetectedEvent(event) {
-  if (!event.voice_id) {
+  if (!event.voice_id || isDismissedMeeting(event.meeting_id)) {
     return;
   }
   if (
@@ -1519,12 +1606,14 @@ async function handleStartRecording() {
       state.liveMeetingId !== null &&
       Number(state.liveMeetingId) === Number(nextMeetingId);
 
+    dismissedLiveMeetingId = null;
     state.liveMeetingId = nextMeetingId;
     state.liveMeetingTitle = result.meeting?.titulo || dom.titleInput.value.trim();
     state.liveMeetingWavPath = result.meeting?.wav_path || null;
     if (!isSameMeeting) {
       state.liveSegments = [];
       state.liveVoices = [];
+      clearLiveVoiceUiState();
       autoScrollEnabled = true;
       hasUnseenSegments = false;
     }
@@ -1581,6 +1670,117 @@ async function handleStopRecording() {
   }
 }
 
+async function handleNewTranscription() {
+  if (!canStartNewTranscription(state, { recordingActionPending })) {
+    return;
+  }
+
+  const wasRecording = state.status.state === "recording";
+  const previousMeetingId = state.liveMeetingId;
+  const previousMeetingTitle = state.liveMeetingTitle;
+  let savedMeeting = null;
+  let shouldFocusTitle = false;
+
+  recordingActionPending = true;
+  newTranscriptionPending = true;
+  if (wasRecording) {
+    state.status.state = "stopping";
+    renderHeader();
+  }
+  renderControls();
+
+  try {
+    if (wasRecording) {
+      const result = await stopRecording();
+      savedMeeting = result.meeting ?? null;
+      if (result.meeting?.id) {
+        state.liveMeetingId = result.meeting.id;
+        state.liveMeetingTitle = result.meeting.titulo || state.liveMeetingTitle;
+        state.liveMeetingWavPath = result.meeting.wav_path ?? state.liveMeetingWavPath;
+      }
+      applyStatusPayload(result.status);
+
+      if (result.status?.state === "error") {
+        await loadMeetingsList();
+        notify(
+          result.status.last_error ||
+            "A gravação foi encerrada com erro. A transcrição atual foi mantida na tela para conferência.",
+          {
+            level: "error",
+            title: "Erro ao finalizar gravação",
+            autoHideMs: 0,
+          },
+        );
+        return;
+      }
+    }
+
+    await loadMeetingsList();
+
+    dismissedLiveMeetingId = savedMeeting?.id ?? state.liveMeetingId ?? previousMeetingId ?? null;
+    state = resetLiveSession(state);
+    clearLiveVoiceUiState();
+    autoScrollEnabled = true;
+    hasUnseenSegments = false;
+    dom.titleInput.value = "";
+
+    renderHeader();
+    renderBanners();
+    renderControls();
+    renderLiveTranscript();
+    renderLiveVoices();
+
+    shouldFocusTitle = true;
+
+    const savedTitle = savedMeeting?.titulo || previousMeetingTitle;
+    const savedLabel = savedTitle
+      ? `"${savedTitle}"`
+      : dismissedLiveMeetingId !== null
+        ? `Reunião #${dismissedLiveMeetingId}`
+        : "A transcrição anterior";
+
+    if (state.meetingsError) {
+      notify(
+        `${savedLabel} foi encerrada e o painel está pronto para uma nova transcrição, mas não foi possível atualizar a lista de reuniões agora.`,
+        {
+          level: "warning",
+          title: "Nova transcrição pronta",
+          autoHideMs: 8000,
+        },
+      );
+    } else {
+      notify(
+        `${savedLabel} foi salva no histórico. Nova transcrição pronta para gravar.`,
+        {
+          level: "success",
+          title: "Nova transcrição pronta",
+          autoHideMs: 5000,
+        },
+      );
+    }
+  } catch (error) {
+    notify(
+      getErrorMessage(
+        error,
+        "Não foi possível salvar a transcrição atual para iniciar uma nova.",
+      ),
+      {
+        level: "error",
+        title: "Falha ao iniciar nova transcrição",
+        autoHideMs: 0,
+      },
+    );
+    await syncStatusFromApi({ hydrateActive: true });
+  } finally {
+    recordingActionPending = false;
+    newTranscriptionPending = false;
+    renderControls();
+    if (shouldFocusTitle && !dom.titleInput.disabled) {
+      dom.titleInput.focus();
+    }
+  }
+}
+
 function bindEvents() {
   // Tabs click & keyboard navigation
   dom.tabs.forEach((btn, idx) => {
@@ -1603,6 +1803,9 @@ function bindEvents() {
   });
   dom.btnStop.addEventListener("click", () => {
     void handleStopRecording();
+  });
+  dom.btnNewTranscription.addEventListener("click", () => {
+    void handleNewTranscription();
   });
 
   // Smart auto-scroll tracking

@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   applyVoiceRename,
+  canStartNewTranscription,
   createInitialState,
   extractFilenameFromContentDisposition,
   formatDeviceMode,
@@ -11,6 +12,7 @@ import {
   formatSegmentLine,
   mergeSegments,
   nextReconnectDelayMs,
+  resetLiveSession,
   shouldAutoScroll,
   upsertVoice,
 } from "../../src/web/static/state.js";
@@ -325,4 +327,135 @@ test("mergeSegments interleaves microphone and sink segments chronologically wit
 
   const voices = upsertVoice([], micSeg);
   assert.equal(voices.length, 0);
+});
+
+test("resetLiveSession clears live workspace and status session fields immutably while preserving history", () => {
+  const initial = createInitialState();
+  initial.activeTab = "live";
+  initial.wsState = "connected";
+  initial.status = {
+    ...initial.status,
+    state: "idle",
+    device: "cuda",
+    whisper_model: "large-v3-turbo",
+    database_available: true,
+    save_wav_default: true,
+    capture_mic_default: true,
+    hf_token_configured: true,
+    elapsed_s: 142.5,
+    started_at: "2026-12-18T14:00:00Z",
+    active_meeting: { id: 7, titulo: "Daily" },
+    voices: [{ voice_id: "Voz 1", speaker_name: "Ana" }],
+  };
+  initial.liveMeetingId = 7;
+  initial.liveMeetingTitle = "Daily";
+  initial.liveMeetingWavPath = "/tmp/daily.wav";
+  initial.liveSegments = [{ id: 1, t_ini: 1.0, texto: "Bom dia" }];
+  initial.liveVoices = [{ voice_id: "Voz 1", speaker_name: "Ana" }];
+  initial.meetings = [{ id: 7, titulo: "Daily", segment_count: 1 }];
+  initial.selectedMeetingId = 7;
+  initial.selectedMeetingDetail = { id: 7, titulo: "Daily", segments: [{ id: 1, texto: "Bom dia" }] };
+
+  const next = resetLiveSession(initial);
+
+  assert.notEqual(next, initial);
+  assert.notEqual(next.status, initial.status);
+
+  // Live workspace cleared
+  assert.equal(next.liveMeetingId, null);
+  assert.equal(next.liveMeetingTitle, "");
+  assert.equal(next.liveMeetingWavPath, null);
+  assert.deepEqual(next.liveSegments, []);
+  assert.deepEqual(next.liveVoices, []);
+
+  // Session status fields cleared
+  assert.equal(next.status.elapsed_s, 0);
+  assert.equal(next.status.started_at, null);
+  assert.equal(next.status.active_meeting, null);
+  assert.deepEqual(next.status.voices, []);
+
+  // Telemetry, config and history preserved
+  assert.equal(next.status.device, "cuda");
+  assert.equal(next.status.whisper_model, "large-v3-turbo");
+  assert.equal(next.status.database_available, true);
+  assert.equal(next.status.save_wav_default, true);
+  assert.equal(next.status.capture_mic_default, true);
+  assert.equal(next.status.hf_token_configured, true);
+  assert.equal(next.activeTab, "live");
+  assert.equal(next.wsState, "connected");
+  assert.deepEqual(next.meetings, initial.meetings);
+  assert.equal(next.selectedMeetingId, 7);
+  assert.deepEqual(next.selectedMeetingDetail, initial.selectedMeetingDetail);
+
+  // Original state was not mutated
+  assert.equal(initial.liveMeetingId, 7);
+  assert.equal(initial.liveSegments.length, 1);
+  assert.equal(initial.status.elapsed_s, 142.5);
+  assert.equal(initial.status.voices.length, 1);
+
+  // Null / invalid input handled safely
+  assert.equal(resetLiveSession(null), null);
+  assert.equal(resetLiveSession(undefined), undefined);
+  assert.equal(resetLiveSession("invalid"), "invalid");
+});
+
+test("canStartNewTranscription evaluates recording state, pending actions, DB availability and live content", () => {
+  // Invalid or partial input
+  assert.equal(canStartNewTranscription(null), false);
+  assert.equal(canStartNewTranscription(undefined), false);
+  assert.equal(canStartNewTranscription({}), false);
+
+  // Idle empty workspace
+  const idleEmpty = createInitialState();
+  assert.equal(canStartNewTranscription(idleEmpty), false);
+
+  // Recording even with empty workspace
+  const recordingEmpty = createInitialState();
+  recordingEmpty.status.state = "recording";
+  assert.equal(canStartNewTranscription(recordingEmpty), true);
+
+  // Pending action blocks
+  assert.equal(canStartNewTranscription(recordingEmpty, { recordingActionPending: true }), false);
+
+  // Stopping blocks
+  const stopping = createInitialState();
+  stopping.status.state = "stopping";
+  stopping.liveMeetingId = 1;
+  assert.equal(canStartNewTranscription(stopping), false);
+
+  // Database unavailable blocks even when recording or with content
+  const dbDown = createInitialState();
+  dbDown.status.state = "recording";
+  dbDown.status.database_available = false;
+  dbDown.liveMeetingId = 1;
+  assert.equal(canStartNewTranscription(dbDown), false);
+
+  // Idle with liveMeetingId (including falsy numeric 0)
+  const idleWithMeeting = createInitialState();
+  idleWithMeeting.liveMeetingId = 12;
+  assert.equal(canStartNewTranscription(idleWithMeeting), true);
+
+  const idleWithZeroMeetingId = createInitialState();
+  idleWithZeroMeetingId.liveMeetingId = 0;
+  assert.equal(canStartNewTranscription(idleWithZeroMeetingId), true);
+
+  // Idle with liveSegments only
+  const idleWithSegments = createInitialState();
+  idleWithSegments.liveSegments = [{ id: 1, texto: "Oi" }];
+  assert.equal(canStartNewTranscription(idleWithSegments), true);
+
+  // Idle with liveVoices only
+  const idleWithVoices = createInitialState();
+  idleWithVoices.liveVoices = [{ voice_id: "Voz 1" }];
+  assert.equal(canStartNewTranscription(idleWithVoices), true);
+
+  // Error state without content vs with content
+  const errorEmpty = createInitialState();
+  errorEmpty.status.state = "error";
+  assert.equal(canStartNewTranscription(errorEmpty), false);
+
+  const errorWithContent = createInitialState();
+  errorWithContent.status.state = "error";
+  errorWithContent.liveSegments = [{ id: 2, texto: "Fala antes do erro" }];
+  assert.equal(canStartNewTranscription(errorWithContent), true);
 });
