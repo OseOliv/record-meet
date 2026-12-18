@@ -95,19 +95,51 @@ def test_cli_check_cuda_bootstraps_and_returns_nonzero_on_error() -> None:
     assert "Preflight failed" in text
 
 
-def test_cli_without_check_flag_returns_zero() -> None:
+def test_cli_without_check_flag_starts_server_with_overrides() -> None:
     output = io.StringIO()
+    captured_settings: list[Settings] = []
+
+    def fake_server_runner(settings: Settings) -> int:
+        captured_settings.append(settings)
+        return 0
+
     code = main(
-        ["--device", "cpu"],
+        ["--device", "cpu", "--host", "127.0.0.1", "--port", "8765"],
         settings_factory=lambda: Settings(_env_file=None),
         preflight_runner=_ok_report,
         cuda_bootstrapper=lambda: None,
+        server_runner=fake_server_runner,
         stream=output,
     )
     text = output.getvalue()
     assert code == 0
+    assert len(captured_settings) == 1
+    assert captured_settings[0].device == "cpu"
+    assert captured_settings[0].host == "127.0.0.1"
+    assert captured_settings[0].port == 8765
     assert "Preflight passed." in text
-    assert "upcoming issues" in text
+    assert "http://127.0.0.1:8765" in text
+
+
+def test_cli_check_flag_does_not_start_server() -> None:
+    output = io.StringIO()
+    called = False
+
+    def fake_server_runner(_settings: Settings) -> int:
+        nonlocal called
+        called = True
+        return 0
+
+    code = main(
+        ["--device", "cpu", "--check"],
+        settings_factory=lambda: Settings(_env_file=None),
+        preflight_runner=_ok_report,
+        cuda_bootstrapper=lambda: None,
+        server_runner=fake_server_runner,
+        stream=output,
+    )
+    assert code == 0
+    assert called is False
 
 
 def test_cli_invalid_port_returns_two_and_writes_stderr(
