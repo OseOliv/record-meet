@@ -11,17 +11,25 @@ import pytest
 from audio.models import (
     AudioCaptureConfig,
     AudioSinkInfo,
+    AudioSourceInfo,
     DefaultSinkNotFoundError,
+    DefaultSourceNotFoundError,
     PipeWireError,
     PipeWireUnavailableError,
 )
 from audio.pipewire import (
     DefaultSinkMonitor,
+    DefaultSourceMonitor,
     build_pw_record_command,
+    build_pw_record_source_command,
     extract_default_sink_name_from_metadata_events,
+    extract_default_source_name_from_metadata_events,
     parse_pw_dump_default_sink,
+    parse_pw_dump_default_source,
     parse_wpctl_inspect,
+    parse_wpctl_inspect_source,
     resolve_default_sink,
+    resolve_default_source,
 )
 
 SAMPLE_WPCTL_SINK = """\
@@ -444,5 +452,228 @@ def test_default_sink_monitor_resyncs_after_corrupt_prefix_and_split_utf8() -> N
             assert detected == [sink_b]
         finally:
             await monitor.stop()
+
+    asyncio.run(run())
+
+
+def test_parse_wpctl_inspect_source_and_rejects_sink() -> None:
+    source = parse_wpctl_inspect_source(SAMPLE_WPCTL_MICROPHONE)
+    assert source == AudioSourceInfo(
+        node_id=49,
+        serial="49",
+        node_name="alsa_input.usb-mic.mono-fallback",
+        description="USB Condenser Microphone",
+        media_class="Audio/Source",
+    )
+    assert source.target_spec == "49"
+
+    with pytest.raises(DefaultSourceNotFoundError, match="Audio/Source"):
+        parse_wpctl_inspect_source(SAMPLE_WPCTL_SINK)
+
+
+def test_extract_and_parse_pw_dump_default_source() -> None:
+    assert extract_default_source_name_from_metadata_events(SAMPLE_PW_DUMP_OBJECTS) == (
+        "alsa_input.usb-mic"
+    )
+
+    configured_only = [
+        {
+            "id": 36,
+            "type": "PipeWire:Interface:Metadata",
+            "props": {"metadata.name": "default"},
+            "metadata": [
+                {
+                    "key": "default.configured.audio.source",
+                    "value": '{"name":"alsa_input.configured-mic"}',
+                }
+            ],
+        }
+    ]
+    assert extract_default_source_name_from_metadata_events(configured_only) == (
+        "alsa_input.configured-mic"
+    )
+
+    source = parse_pw_dump_default_source(json.dumps(SAMPLE_PW_DUMP_OBJECTS))
+    assert source == AudioSourceInfo(
+        node_id=63,
+        serial="106",
+        node_name="alsa_input.usb-mic",
+        description="USB Mic",
+        media_class="Audio/Source",
+    )
+
+    sink_as_source = [
+        {
+            "id": 36,
+            "type": "PipeWire:Interface:Metadata",
+            "props": {"metadata.name": "default"},
+            "metadata": [
+                {
+                    "key": "default.audio.source",
+                    "value": {"name": "bluez_output.AA_BB_CC.a2dp-sink"},
+                }
+            ],
+        },
+        SAMPLE_PW_DUMP_OBJECTS[2],
+    ]
+    with pytest.raises(DefaultSourceNotFoundError, match="Audio/Source"):
+        parse_pw_dump_default_source(json.dumps(sink_as_source))
+
+
+def test_build_pw_record_source_command_omits_capture_sink_property() -> None:
+    config = AudioCaptureConfig(sample_rate=48000, channels=2, latency_ms=100)
+    source = AudioSourceInfo(
+        node_id=63,
+        serial="106",
+        node_name="alsa_input.usb-mic",
+        description="USB Mic",
+    )
+
+    cmd = build_pw_record_source_command(source, config)
+    assert cmd == [
+        "pw-record",
+        "--target",
+        "106",
+        "--rate",
+        "48000",
+        "--channels",
+        "2",
+        "--format",
+        "s16",
+        "--latency",
+        "100ms",
+        "-",
+    ]
+    assert "-P" not in cmd
+    assert all("stream.capture.sink" not in arg for arg in cmd)
+
+    wrong_class = AudioSourceInfo(
+        node_id=1,
+        serial="1",
+        node_name="sink.a",
+        description="Sink",
+        media_class="Audio/Sink",
+    )
+    with pytest.raises(DefaultSourceNotFoundError):
+        build_pw_record_source_command(wrong_class, config)
+
+    empty_target = AudioSourceInfo(node_id=1, serial=None, node_name="  ", description="Empty")
+    with pytest.raises(ValueError, match="target_spec"):
+        build_pw_record_source_command(empty_target, config)
+
+
+def test_resolve_default_source_wpctl_and_pw_dump_fallback() -> None:
+    async def run() -> None:
+        calls: list[tuple[str, ...]] = []
+
+        async def fake_exec(*cmd: str, **_kwargs: Any) -> _FakeSubprocess:
+            calls.append(cmd)
+            if cmd[0] == "wpctl":
+                return _FakeSubprocess(stdout_chunks=[SAMPLE_WPCTL_MICROPHONE.encode("utf-8")])
+            return _FakeSubprocess(
+                stdout_chunks=[json.dumps(SAMPLE_PW_DUMP_OBJECTS).encode("utf-8")]
+            )
+
+        resolved = await resolve_default_source(
+            which=lambda name: f"/usr/bin/{name}",
+            create_subprocess_exec=fake_exec,  # type: ignore[arg-type]
+        )
+        assert resolved.node_name == "alsa_input.usb-mic.mono-fallback"
+        assert calls == [("wpctl", "inspect", "@DEFAULT_AUDIO_SOURCE@")]
+
+        calls.clear()
+
+        async def wpctl_fails_exec(*cmd: str, **_kwargs: Any) -> _FakeSubprocess:
+            calls.append(cmd)
+            if cmd[0] == "wpctl":
+                return _FakeSubprocess(returncode=1, stderr=b"no default source")
+            return _FakeSubprocess(
+                stdout_chunks=[json.dumps(SAMPLE_PW_DUMP_OBJECTS).encode("utf-8")]
+            )
+
+        fallback = await resolve_default_source(
+            which=lambda name: f"/usr/bin/{name}",
+            create_subprocess_exec=wpctl_fails_exec,  # type: ignore[arg-type]
+        )
+        assert fallback.node_name == "alsa_input.usb-mic"
+        assert calls == [("wpctl", "inspect", "@DEFAULT_AUDIO_SOURCE@"), ("pw-dump",)]
+
+    asyncio.run(run())
+
+
+def test_default_source_monitor_detects_metadata_and_polling_changes() -> None:
+    source_a = AudioSourceInfo(node_id=1, serial="11", node_name="mic.a", description="Mic A")
+    source_b = AudioSourceInfo(node_id=2, serial="22", node_name="mic.b", description="Mic B")
+
+    async def run() -> None:
+        metadata_proc = _FakeSubprocess(stream_mode=True)
+        detected: list[AudioSourceInfo] = []
+        changed_event = asyncio.Event()
+
+        async def fake_exec(*_cmd: str, **_kwargs: Any) -> _FakeSubprocess:
+            return metadata_proc
+
+        async def resolver() -> AudioSourceInfo:
+            return source_b
+
+        async def on_change(new_source: AudioSourceInfo) -> None:
+            detected.append(new_source)
+            changed_event.set()
+
+        monitor = DefaultSourceMonitor(
+            source_resolver=resolver,
+            poll_interval_s=30.0,
+            which=lambda _name: "/usr/bin/pw-dump",
+            create_subprocess_exec=fake_exec,  # type: ignore[arg-type]
+        )
+        await monitor.start(source_a, on_change)
+        try:
+            payload = json.dumps(
+                [
+                    {
+                        "id": 36,
+                        "type": "PipeWire:Interface:Metadata",
+                        "props": {"metadata.name": "default"},
+                        "metadata": [
+                            {
+                                "key": "default.audio.source",
+                                "value": {"name": "mic.b"},
+                            }
+                        ],
+                    }
+                ]
+            ).encode("utf-8")
+            metadata_proc.stdout.feed_data(payload + b"\n")
+            await asyncio.wait_for(changed_event.wait(), timeout=1.0)
+            assert detected == [source_b]
+        finally:
+            await monitor.stop()
+
+        assert metadata_proc.terminated
+
+        current = [source_a]
+        polled: list[AudioSourceInfo] = []
+        polled_event = asyncio.Event()
+
+        async def poll_resolver() -> AudioSourceInfo:
+            return current[0]
+
+        def on_poll_change(new_source: AudioSourceInfo) -> None:
+            polled.append(new_source)
+            polled_event.set()
+
+        poll_monitor = DefaultSourceMonitor(
+            source_resolver=poll_resolver,
+            poll_interval_s=0.02,
+            which=lambda _name: None,
+        )
+        await poll_monitor.start(source_a, on_poll_change)
+        try:
+            await asyncio.sleep(0.03)
+            current[0] = source_b
+            await asyncio.wait_for(polled_event.wait(), timeout=1.0)
+            assert polled == [source_b]
+        finally:
+            await poll_monitor.stop()
 
     asyncio.run(run())

@@ -43,6 +43,11 @@
           <span id="sink-name">—</span>
         </div>
 
+        <div class="telemetry-chip" id="source-chip" hidden title="Microfone (PipeWire)">
+          <span class="chip-label">Microfone</span>
+          <span id="source-name">—</span>
+        </div>
+
         <div class="telemetry-chip ws-chip" id="ws-badge" data-ws="disconnected">
           <span class="ws-dot" aria-hidden="true"></span>
           <span id="ws-label">Desconectado</span>
@@ -118,10 +123,17 @@
               >
             </div>
 
-            <label class="checkbox-toggle" for="save-wav-toggle">
-              <input type="checkbox" id="save-wav-toggle">
-              <span>Salvar áudio (.wav)</span>
-            </label>
+            <div class="controls-toggles">
+              <label class="checkbox-toggle" for="save-wav-toggle">
+                <input type="checkbox" id="save-wav-toggle">
+                <span>Salvar áudio (.wav)</span>
+              </label>
+
+              <label class="checkbox-toggle" for="capture-mic-toggle">
+                <input type="checkbox" id="capture-mic-toggle">
+                <span>Incluir microfone</span>
+              </label>
+            </div>
 
             <div class="controls-actions">
               <button type="button" id="btn-record" class="btn btn-primary">

@@ -291,3 +291,38 @@ test("extractFilenameFromContentDisposition parses quoted, RFC5987 and fallback 
 
   assert.equal(extractFilenameFromContentDisposition("", "fallback.txt"), "fallback.txt");
 });
+
+test("createInitialState initializes microphone status fields with safe defaults", () => {
+  const initial = createInitialState();
+  assert.equal(initial.status.capture_mic_default, false);
+  assert.equal(initial.status.capture_mic, false);
+  assert.equal(initial.status.mic_status, "disabled");
+  assert.equal(initial.status.source, null);
+});
+
+test("mergeSegments interleaves microphone and sink segments chronologically without polluting voices", () => {
+  const sinkSeg = {
+    id: 1,
+    t_ini: 5.0,
+    voice_id: "Voz 1",
+    speaker_name: "Voz 1",
+    texto: "Fala remota",
+  };
+  const micSeg = {
+    id: 2,
+    t_ini: 2.0,
+    voice_id: null,
+    speaker_name: "Você",
+    texto: "Fala local",
+  };
+
+  const merged = mergeSegments([sinkSeg], [micSeg]);
+  assert.deepEqual(
+    merged.map((s) => s.speaker_name),
+    ["Você", "Voz 1"],
+  );
+  assert.equal(formatSegmentLine(merged[0]), "[00:02] Você: Fala local");
+
+  const voices = upsertVoice([], micSeg);
+  assert.equal(voices.length, 0);
+});

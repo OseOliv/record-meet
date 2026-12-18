@@ -182,3 +182,21 @@ def test_diarization_fields_in_public_summary() -> None:
     summary = settings.public_summary()
     assert summary["diarization_model"] == "pyannote/speaker-diarization-3.1"
     assert summary["diarization_similarity_threshold"] == "0.78"
+
+
+def test_mic_capture_defaults_validation_and_public_summary() -> None:
+    defaults = _make_settings()
+    assert defaults.capture_mic is False
+    assert defaults.mic_speaker_name == "Você"
+
+    custom = _make_settings(capture_mic=True, mic_speaker_name="  João  ")
+    assert custom.capture_mic is True
+    assert custom.mic_speaker_name == "João"
+    summary = custom.public_summary()
+    assert summary["capture_mic"] == "true"
+    assert summary["mic_speaker_name"] == "João"
+
+    with pytest.raises(ValidationError):
+        _make_settings(mic_speaker_name="   ")
+    with pytest.raises(ValidationError):
+        _make_settings(mic_speaker_name="")

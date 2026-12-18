@@ -11,11 +11,12 @@ import pytest
 from audio.models import AudioCaptureConfig, AudioChunk, AudioSinkInfo
 from audio.processing import (
     downmix_to_mono,
+    mix_pcm_s16le,
     pcm_s16le_to_float32,
     pcm_s16le_to_mono_16k,
     resample_mono,
 )
-from audio.wav_writer import WavStreamWriter
+from audio.wav_writer import DualStreamWavMixer, WavStreamWriter
 from config import Settings
 
 
@@ -220,3 +221,65 @@ def test_wav_stream_writer_context_manager_closes_on_exception(tmp_path: Path) -
     with wave.open(str(wav_path), "rb") as reader:
         assert reader.getnframes() == 20
         assert reader.readframes(20) == payload
+
+
+def test_mix_pcm_s16le_saturates_without_wraparound_and_upmixes_mono() -> None:
+    primary = np.array([[30000, -30000], [1000, -1000]], dtype="<i2").tobytes()
+    secondary = np.array([[10000, -10000], [500, -500]], dtype="<i2").tobytes()
+
+    mixed_bytes = mix_pcm_s16le(primary, secondary, channels=2)
+    mixed = np.frombuffer(mixed_bytes, dtype="<i2").reshape(-1, 2)
+    np.testing.assert_array_equal(mixed, np.array([[32767, -32768], [1500, -1500]], dtype="<i2"))
+
+    # Mono secondary upmixed into stereo + zero-padded shorter primary.
+    short_primary = np.array([[100, 200]], dtype="<i2").tobytes()
+    mono_secondary = np.array([[50], [300]], dtype="<i2").tobytes()
+    upmixed = np.frombuffer(
+        mix_pcm_s16le(short_primary, mono_secondary, channels=2, secondary_channels=1),
+        dtype="<i2",
+    ).reshape(-1, 2)
+    np.testing.assert_array_equal(upmixed, np.array([[150, 250], [300, 300]], dtype="<i2"))
+
+    assert mix_pcm_s16le(b"", b"", channels=2) == b""
+
+    with pytest.raises(ValueError, match="not aligned"):
+        mix_pcm_s16le(b"\x00\x01", b"", channels=2)
+
+
+def test_dual_stream_wav_mixer_sync_skew_and_single_stream_fallback(tmp_path: Path) -> None:
+    wav_path = tmp_path / "mixed.wav"
+    sink_chunk = np.array([[1000, 1000]] * 10, dtype="<i2").tobytes()
+    mic_chunk = np.array([[500, 500]] * 10, dtype="<i2").tobytes()
+
+    mixer = DualStreamWavMixer(
+        wav_path,
+        sample_rate=48000,
+        channels=2,
+        sample_width=2,
+        max_skew_chunks=2,
+    )
+    # Pairing sink + source writes mixed frames immediately.
+    assert mixer.write("sink", sink_chunk) == 0
+    assert mixer.write("source", mic_chunk) == len(sink_chunk)
+
+    # Skew overflow flushes excess sink chunks without blocking when source pauses.
+    assert mixer.write("sink", sink_chunk) == 0
+    assert mixer.write("sink", sink_chunk) == 0
+    assert mixer.write("sink", sink_chunk) == len(sink_chunk)
+
+    # Ending source flushes buffered sink chunks and passes subsequent sink chunks directly.
+    assert mixer.mark_stream_ended("source") == len(sink_chunk) * 2
+    assert mixer.write("sink", sink_chunk) == len(sink_chunk)
+
+    mixer.close()
+    mixer.close()  # idempotent
+    assert mixer.is_closed
+
+    with wave.open(str(wav_path), "rb") as reader:
+        assert reader.getnchannels() == 2
+        assert reader.getsampwidth() == 2
+        assert reader.getframerate() == 48000
+        assert reader.getnframes() == 50
+        samples = np.frombuffer(reader.readframes(50), dtype="<i2").reshape(-1, 2)
+        np.testing.assert_array_equal(samples[:10], np.full((10, 2), 1500, dtype="<i2"))
+        np.testing.assert_array_equal(samples[10:], np.full((40, 2), 1000, dtype="<i2"))

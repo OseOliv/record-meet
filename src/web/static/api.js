@@ -66,7 +66,7 @@ export function fetchStatus() {
   return requestJson("/api/status");
 }
 
-export function startRecording({ titulo = "", saveWav } = {}) {
+export function startRecording({ titulo = "", saveWav, captureMic } = {}) {
   const body = {};
   const trimmedTitle = typeof titulo === "string" ? titulo.trim() : "";
   if (trimmedTitle) {
@@ -74,6 +74,9 @@ export function startRecording({ titulo = "", saveWav } = {}) {
   }
   if (typeof saveWav === "boolean") {
     body.save_wav = saveWav;
+  }
+  if (typeof captureMic === "boolean") {
+    body.capture_mic = captureMic;
   }
 
   return requestJson("/api/recordings/start", {

@@ -7,7 +7,7 @@ from enum import StrEnum
 
 from pydantic import BaseModel, Field, model_validator
 
-from audio.models import AudioSinkInfo
+from audio.models import AudioSinkInfo, AudioSourceInfo
 from config import Settings
 from diarization.models import VoiceProfile
 from storage.models import (
@@ -66,6 +66,7 @@ class StartRecordingRequest(BaseModel):
     titulo: str | None = None
     title: str | None = None
     save_wav: bool | None = None
+    capture_mic: bool | None = None
 
     def resolved_title(self) -> str | None:
         """Return trimmed ``titulo`` (or ``title`` fallback), or ``None`` if unset/blank."""
@@ -116,6 +117,25 @@ class SinkInfoResponse(BaseModel):
             serial=sink.serial,
             node_name=sink.node_name,
             description=sink.description,
+        )
+
+
+class SourceInfoResponse(BaseModel):
+    """Serialized PipeWire Audio/Source metadata."""
+
+    node_id: int | None = None
+    serial: str | None = None
+    node_name: str
+    description: str
+
+    @classmethod
+    def from_source_info(cls, source: AudioSourceInfo) -> SourceInfoResponse:
+        """Build a response model from an ``AudioSourceInfo`` instance."""
+        return cls(
+            node_id=source.node_id,
+            serial=source.serial,
+            node_name=source.node_name,
+            description=source.description,
         )
 
 
@@ -251,10 +271,15 @@ class StatusResponse(BaseModel):
     database_available: bool
     hf_token_configured: bool
     save_wav_default: bool
+    capture_mic_default: bool = False
+    capture_mic: bool = False
+    mic_status: str = "disabled"
+    mic_speaker_name: str = "Você"
     active_meeting: MeetingSummaryResponse | None = None
     started_at: datetime | None = None
     elapsed_s: float = 0.0
     sink: SinkInfoResponse | None = None
+    source: SourceInfoResponse | None = None
     voices: list[VoiceResponse] = Field(default_factory=list)
     last_error: str | None = None
 

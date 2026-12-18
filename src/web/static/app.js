@@ -37,6 +37,7 @@ const WS_LABELS = {
 let state = createInitialState();
 let recordingActionPending = false;
 let saveWavInitialized = false;
+let captureMicInitialized = false;
 let autoScrollEnabled = true;
 let hasUnseenSegments = false;
 let timerIntervalId = null;
@@ -61,6 +62,8 @@ const dom = {
   deviceMode: document.getElementById("device-mode"),
   sinkChip: document.getElementById("sink-chip"),
   sinkName: document.getElementById("sink-name"),
+  sourceChip: document.getElementById("source-chip"),
+  sourceName: document.getElementById("source-name"),
   wsBadge: document.getElementById("ws-badge"),
   wsLabel: document.getElementById("ws-label"),
 
@@ -76,6 +79,7 @@ const dom = {
 
   titleInput: document.getElementById("meeting-title-input"),
   saveWavToggle: document.getElementById("save-wav-toggle"),
+  captureMicToggle: document.getElementById("capture-mic-toggle"),
   btnRecord: document.getElementById("btn-record"),
   btnStop: document.getElementById("btn-stop"),
   liveMeetingMeta: document.getElementById("live-meeting-meta"),
@@ -214,6 +218,14 @@ function renderBanners() {
     });
   }
 
+  if (status.capture_mic && status.mic_status === "unavailable") {
+    banners.push({
+      level: "warning",
+      title: "Microfone indisponível",
+      text: "Não foi possível capturar o microfone padrão no PipeWire. A gravação segue normalmente com o áudio do sistema.",
+    });
+  }
+
   if (status.state === "error" && status.last_error && status.database_available !== false) {
     banners.push({
       level: "error",
@@ -292,6 +304,20 @@ function renderHeader() {
     dom.sinkChip.hidden = true;
   }
 
+  if (
+    status.capture_mic &&
+    status.mic_status === "active" &&
+    status.source &&
+    (status.source.description || status.source.node_name)
+  ) {
+    const sourceLabel = status.source.description || status.source.node_name;
+    dom.sourceChip.hidden = false;
+    dom.sourceName.textContent = sourceLabel;
+    dom.sourceChip.title = `Microfone: ${sourceLabel}`;
+  } else {
+    dom.sourceChip.hidden = true;
+  }
+
   dom.wsBadge.dataset.ws = wsState;
   dom.wsLabel.textContent = WS_LABELS[wsState] || wsState;
 
@@ -308,6 +334,7 @@ function renderControls() {
   dom.btnStop.disabled = recordingActionPending || !isRecording;
   dom.titleInput.disabled = isRecording || isStopping || recordingActionPending;
   dom.saveWavToggle.disabled = isRecording || isStopping || recordingActionPending;
+  dom.captureMicToggle.disabled = isRecording || isStopping || recordingActionPending;
 
   if (liveMeetingId !== null) {
     dom.liveMeetingMeta.hidden = false;
@@ -1180,6 +1207,10 @@ function applyStatusPayload(statusPayload) {
     dom.saveWavToggle.checked = statusPayload.save_wav_default;
     saveWavInitialized = true;
   }
+  if (!captureMicInitialized && typeof statusPayload.capture_mic_default === "boolean") {
+    dom.captureMicToggle.checked = statusPayload.capture_mic_default;
+    captureMicInitialized = true;
+  }
 
   if (statusPayload.active_meeting) {
     const active = statusPayload.active_meeting;
@@ -1261,7 +1292,10 @@ function handleWsStatusEvent(event) {
     diarization_status: event.diarization_status ?? state.status.diarization_status,
     started_at: event.started_at !== undefined ? event.started_at : state.status.started_at,
     elapsed_s: event.elapsed_s !== undefined ? event.elapsed_s : state.status.elapsed_s,
+    capture_mic: event.capture_mic !== undefined ? event.capture_mic : state.status.capture_mic,
+    mic_status: event.mic_status !== undefined ? event.mic_status : state.status.mic_status,
     sink: event.sink !== undefined ? event.sink : state.status.sink,
+    source: event.source !== undefined ? event.source : state.status.source,
   };
 
   if (event.event === "recording_started" && event.meeting_id) {
@@ -1300,6 +1334,16 @@ function handleWsStatusEvent(event) {
       ? `Dispositivo de áudio alterado: ${prevName} → ${nextName}.`
       : `Dispositivo de áudio alterado para ${nextName}.`;
     notify(desc, { level: "info", title: "Troca de dispositivo de áudio", autoHideMs: 8000 });
+  } else if (event.event === "source_changed") {
+    const prevName = event.previous_source?.description || event.previous_source?.node_name;
+    const nextName = event.source?.description || event.source?.node_name || "novo microfone";
+    const desc = prevName
+      ? `Microfone alterado: ${prevName} → ${nextName}.`
+      : `Microfone alterado para ${nextName}.`;
+    notify(desc, { level: "info", title: "Troca de microfone", autoHideMs: 8000 });
+  } else if (event.event === "source_unavailable") {
+    state.status.mic_status = "unavailable";
+    state.status.source = null;
   }
 
   if (state.liveSegments.length === 0 && prevState !== state.status.state) {
@@ -1411,9 +1455,13 @@ function handleWsErrorEvent(event) {
   const title = isRecoverable
     ? event.code === "diarization_degraded"
       ? "Diarização degradada"
-      : event.code
-        ? `Aviso (${event.code})`
-        : "Aviso do servidor"
+      : event.code === "mic_unavailable"
+        ? "Microfone indisponível"
+        : event.code === "mic_capture_error"
+          ? "Captura de microfone interrompida"
+          : event.code
+            ? `Aviso (${event.code})`
+            : "Aviso do servidor"
     : event.code
       ? `Erro (${event.code})`
       : "Erro do servidor";
@@ -1462,6 +1510,7 @@ async function handleStartRecording() {
     const result = await startRecording({
       titulo: dom.titleInput.value,
       saveWav: dom.saveWavToggle.checked,
+      captureMic: dom.captureMicToggle.checked,
     });
 
     const nextMeetingId = result.meeting?.id ?? null;

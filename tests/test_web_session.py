@@ -15,6 +15,8 @@ from audio.models import (
     AudioCaptureConfig,
     AudioChunk,
     AudioSinkInfo,
+    AudioSourceInfo,
+    DefaultSourceNotFoundError,
     PipeWireError,
     PipeWireUnavailableError,
 )
@@ -979,5 +981,341 @@ def test_cancelled_capture_start_rolls_back_orphan_meeting() -> None:
         assert created[0].stopped is True
         assert len(repo.meetings) == 0
         assert manager.state == RecordingState.IDLE
+
+    asyncio.run(_run())
+
+
+class _FakeSourceCapture:
+    def __init__(
+        self,
+        config: AudioCaptureConfig,
+        on_source_change: Any = None,
+        *,
+        chunks_to_emit: list[AudioChunk] | None = None,
+        start_error: Exception | None = None,
+        stream_error: Exception | None = None,
+        wait_for_stop: bool = False,
+        source: AudioSourceInfo | None = None,
+    ) -> None:
+        self.config = config
+        self.on_source_change = on_source_change
+        self._chunks = list(chunks_to_emit or [])
+        self._start_error = start_error
+        self._stream_error = stream_error
+        self._wait_for_stop = wait_for_stop
+        self.current_source = source or AudioSourceInfo(
+            node_id=20,
+            serial="200",
+            node_name="alsa_input.usb-mic",
+            description="USB Mic",
+        )
+        self.started = False
+        self.stopped = False
+        self.session_start_monotonic: float | None = None
+        self._stop_event = asyncio.Event()
+
+    def set_session_start_monotonic(self, value: float | None) -> None:
+        self.session_start_monotonic = value
+
+    async def start(self) -> None:
+        if self._start_error is not None:
+            raise self._start_error
+        self.started = True
+
+    async def stop(self) -> None:
+        self.stopped = True
+        self._stop_event.set()
+
+    async def chunks(self) -> AsyncIterator[AudioChunk]:
+        for chunk in self._chunks:
+            if self._stop_event.is_set():
+                break
+            yield chunk
+        if self._stream_error is not None:
+            raise self._stream_error
+        if self._wait_for_stop:
+            await self._stop_event.wait()
+
+
+def test_dual_stream_mic_capture_unifies_chronologically_and_mixes_wav(tmp_path: Path) -> None:
+    import wave
+
+    async def _run() -> None:
+        settings = Settings(
+            _env_file=None,
+            device="cpu",
+            data_dir=tmp_path,
+            mic_speaker_name="Você",
+        )
+        repo = InMemoryMeetingRepository()
+        ws = _RecordingWSManager()
+
+        sink_pcm = np.array([[1000, 1000]] * 160, dtype="<i2").tobytes()
+        mic_pcm = np.array([[500, 500]] * 160, dtype="<i2").tobytes()
+        sink_chunk = AudioChunk(
+            pcm_s16le=sink_pcm,
+            sample_rate=48000,
+            channels=2,
+            sample_width=2,
+            sequence=0,
+            timestamp_s=2.0,
+            duration_s=0.2,
+            sink_name="alsa_output.default",
+            source_kind="sink",
+        )
+        mic_chunk = AudioChunk(
+            pcm_s16le=mic_pcm,
+            sample_rate=48000,
+            channels=2,
+            sample_width=2,
+            sequence=0,
+            timestamp_s=1.0,
+            duration_s=0.2,
+            sink_name="alsa_input.usb-mic",
+            source_kind="source",
+        )
+
+        created_mic: list[_FakeSourceCapture] = []
+
+        def source_factory(cfg: AudioCaptureConfig, cb: Any) -> _FakeSourceCapture:
+            cap = _FakeSourceCapture(cfg, cb, chunks_to_emit=[mic_chunk], wait_for_stop=True)
+            created_mic.append(cap)
+            return cap
+
+        manager = RecordingSessionManager(
+            settings,
+            repository=repo,  # type: ignore[arg-type]
+            ws_manager=ws,
+            capture_factory=lambda cfg, cb: _FakeCapture(
+                cfg,
+                cb,
+                chunks_to_emit=[sink_chunk],
+                wait_for_stop=True,
+            ),
+            source_capture_factory=source_factory,
+            transcriber_factory=lambda _c, _w: _FakeStreamingTranscriber(),
+            diarization_session_factory=lambda c, _d, vd, st: SpeakerDiarizationSession(
+                c, diarizer=_FakeDiarizer(c), on_voice_detected=vd, on_status=st
+            ),
+        )
+
+        started = await manager.start_recording(
+            titulo="Reunião Dual",
+            save_wav=True,
+            capture_mic=True,
+        )
+        assert started.status.capture_mic is True
+        assert started.status.mic_status == "active"
+        assert started.status.source is not None
+        assert started.status.source.node_name == "alsa_input.usb-mic"
+        assert created_mic[0].session_start_monotonic is not None
+
+        # Simulate hot-swap of microphone in runtime.
+        new_mic = AudioSourceInfo(
+            node_id=21,
+            serial="201",
+            node_name="bluez_input.headset",
+            description="Headset Mic",
+        )
+        await created_mic[0].on_source_change(created_mic[0].current_source, new_mic)
+        assert manager.get_status().source is not None
+        assert manager.get_status().source.node_name == "bluez_input.headset"
+
+        await asyncio.sleep(0.05)
+        stopped = await manager.stop_recording()
+        assert stopped.status.state == RecordingState.IDLE
+        assert created_mic[0].stopped is True
+
+        # Check chronological ordering and speaker labels in repository.
+        meeting = repo.get_meeting(started.meeting.id, include_segments=True, include_voices=True)
+        assert meeting is not None
+        assert [seg.t_ini for seg in meeting.segments] == [1.0, 2.0]
+        assert meeting.segments[0].t_falante == "Você"
+        assert meeting.segments[0].voice_id is None
+        assert meeting.segments[1].voice_id == "Voz 1"
+        # Microphone must not pollute diarized voices list.
+        assert [v.voice_id for v in meeting.voices] == ["Voz 1"]
+
+        # Check WS events (source_changed + unique monotonic segment sequences).
+        assert any(
+            e["type"] == "status"
+            and e["event"] == "source_changed"
+            and e["previous_source"]["node_name"] == "alsa_input.usb-mic"
+            and e["source"]["node_name"] == "bluez_input.headset"
+            for e in ws.events
+        )
+        seg_events = [e for e in ws.events if e["type"] == "segment"]
+        assert len(seg_events) == 2
+        assert len({e["sequence"] for e in seg_events}) == 2
+
+        # Check mixed WAV file has summed samples (1000 + 500 = 1500).
+        assert meeting.wav_path is not None
+        with wave.open(meeting.wav_path, "rb") as reader:
+            assert reader.getnchannels() == 2
+            assert reader.getnframes() == 160
+            samples = np.frombuffer(reader.readframes(160), dtype="<i2").reshape(-1, 2)
+            np.testing.assert_array_equal(samples, np.full((160, 2), 1500, dtype="<i2"))
+
+    asyncio.run(_run())
+
+
+def test_mic_unavailable_at_start_falls_back_to_sink_with_recoverable_warning(
+    tmp_path: Path,
+) -> None:
+    import wave
+
+    async def _run() -> None:
+        settings = Settings(_env_file=None, device="cpu", data_dir=tmp_path)
+        repo = InMemoryMeetingRepository()
+        ws = _RecordingWSManager()
+
+        sink_chunk = AudioChunk(
+            pcm_s16le=np.array([[800, 800]] * 80, dtype="<i2").tobytes(),
+            sample_rate=48000,
+            channels=2,
+            sample_width=2,
+            sequence=0,
+            timestamp_s=0.5,
+            duration_s=0.2,
+            sink_name="alsa_output.default",
+        )
+
+        manager = RecordingSessionManager(
+            settings,
+            repository=repo,  # type: ignore[arg-type]
+            ws_manager=ws,
+            capture_factory=lambda cfg, cb: _FakeCapture(
+                cfg, cb, chunks_to_emit=[sink_chunk], wait_for_stop=True
+            ),
+            source_capture_factory=lambda cfg, cb: _FakeSourceCapture(
+                cfg,
+                cb,
+                start_error=DefaultSourceNotFoundError("No default Audio/Source"),
+            ),
+            transcriber_factory=lambda _c, _w: _FakeStreamingTranscriber(),
+            diarization_session_factory=lambda c, _d, vd, st: SpeakerDiarizationSession(
+                c, diarizer=_FakeDiarizer(c), on_voice_detected=vd, on_status=st
+            ),
+        )
+
+        started = await manager.start_recording(
+            titulo="Sem Mic",
+            save_wav=True,
+            capture_mic=True,
+        )
+        assert started.status.state == RecordingState.RECORDING
+        assert started.status.capture_mic is True
+        assert started.status.mic_status == "unavailable"
+        assert started.status.source is None
+
+        await asyncio.sleep(0.05)
+        stopped = await manager.stop_recording()
+        assert stopped.status.state == RecordingState.IDLE
+        assert len(repo.segments[started.meeting.id]) == 1
+
+        assert any(
+            e["type"] == "error"
+            and e["code"] == "mic_unavailable"
+            and e["recoverable"] is True
+            and e["state"] == "recording"
+            for e in ws.events
+        )
+        assert any(
+            e["type"] == "status" and e["event"] == "source_unavailable" for e in ws.events
+        )
+
+        assert stopped.meeting.wav_path is not None
+        with wave.open(stopped.meeting.wav_path, "rb") as reader:
+            assert reader.getnframes() == 80
+
+    asyncio.run(_run())
+
+
+def test_mic_runtime_failure_keeps_sink_recording_and_fatal_sink_stops_both() -> None:
+    async def _run() -> None:
+        settings = Settings(_env_file=None, device="cpu")
+        repo = InMemoryMeetingRepository()
+        ws = _RecordingWSManager()
+        created_mic: list[_FakeSourceCapture] = []
+
+        def failing_mic_factory(cfg: AudioCaptureConfig, cb: Any) -> _FakeSourceCapture:
+            cap = _FakeSourceCapture(
+                cfg,
+                cb,
+                stream_error=PipeWireError("mic disconnected"),
+            )
+            created_mic.append(cap)
+            return cap
+
+        manager = RecordingSessionManager(
+            settings,
+            repository=repo,  # type: ignore[arg-type]
+            ws_manager=ws,
+            capture_factory=lambda cfg, cb: _FakeCapture(
+                cfg, cb, chunks_to_emit=[_make_chunk(0, 0.0)], wait_for_stop=True
+            ),
+            source_capture_factory=failing_mic_factory,
+            transcriber_factory=lambda _c, _w: _FakeStreamingTranscriber(),
+            diarization_session_factory=lambda c, _d, vd, st: SpeakerDiarizationSession(
+                c, diarizer=_FakeDiarizer(c), on_voice_detected=vd, on_status=st
+            ),
+        )
+
+        started = await manager.start_recording(titulo="Mic Drop", capture_mic=True)
+        for _ in range(50):
+            if manager.get_status().mic_status == "unavailable":
+                break
+            await asyncio.sleep(0.01)
+
+        assert manager.state == RecordingState.RECORDING
+        assert manager.get_status().mic_status == "unavailable"
+        assert manager.get_status().source is None
+        assert created_mic[0].stopped is True
+        assert any(
+            e["type"] == "error" and e["code"] == "mic_capture_error" and e["recoverable"] is True
+            for e in ws.events
+        )
+
+        await manager.stop_recording()
+        assert len(repo.segments[started.meeting.id]) == 1
+
+        # Fatal sink error must tear down BOTH sink and mic cleanly.
+        sink_caps: list[_FakeCapture] = []
+        mic_caps: list[_FakeSourceCapture] = []
+
+        class _FailingSinkCapture(_FakeCapture):
+            async def chunks(self) -> AsyncIterator[AudioChunk]:
+                yield _make_chunk(0, 0.0)
+                raise PipeWireError("sink died")
+
+        def sink_factory(cfg: AudioCaptureConfig, cb: Any) -> _FakeCapture:
+            cap = _FailingSinkCapture(cfg, cb)
+            sink_caps.append(cap)
+            return cap
+
+        def ok_mic_factory(cfg: AudioCaptureConfig, cb: Any) -> _FakeSourceCapture:
+            cap = _FakeSourceCapture(cfg, cb, wait_for_stop=True)
+            mic_caps.append(cap)
+            return cap
+
+        manager2 = RecordingSessionManager(
+            settings,
+            repository=repo,  # type: ignore[arg-type]
+            capture_factory=sink_factory,
+            source_capture_factory=ok_mic_factory,
+            transcriber_factory=lambda _c, _w: _FakeStreamingTranscriber(),
+            diarization_session_factory=lambda c, _d, vd, st: SpeakerDiarizationSession(
+                c, diarizer=_FakeDiarizer(c), on_voice_detected=vd, on_status=st
+            ),
+        )
+        await manager2.start_recording(titulo="Fatal Sink", capture_mic=True)
+        for _ in range(50):
+            if manager2.state == RecordingState.ERROR:
+                break
+            await asyncio.sleep(0.01)
+
+        assert manager2.state == RecordingState.ERROR
+        assert sink_caps[0].stopped is True
+        assert mic_caps[0].stopped is True
 
     asyncio.run(_run())

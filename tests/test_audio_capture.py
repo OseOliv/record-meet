@@ -14,15 +14,16 @@ from typing import Any
 import numpy as np
 import pytest
 
-from audio.capture import PipeWireAudioCapture
+from audio.capture import PipeWireAudioCapture, PipeWireSourceCapture
 from audio.models import (
     AudioCaptureConfig,
     AudioChunk,
     AudioSinkInfo,
+    AudioSourceInfo,
     PipeWireError,
     PipeWireUnavailableError,
 )
-from audio.pipewire import DefaultSinkMonitor, resolve_default_sink
+from audio.pipewire import DefaultSinkMonitor, DefaultSourceMonitor, resolve_default_sink
 
 
 class _FakePipeStream:
@@ -716,3 +717,139 @@ def test_real_pipewire_capture_end_to_end(tmp_path: Path) -> None:
 
     # Ensure no orphaned pw-record / pw-dump child processes remain after stop().
     assert _list_child_pw_processes(os.getpid()) == []
+
+
+class _ManualSourceMonitor(DefaultSourceMonitor):
+    def __init__(self, source_resolver: Any) -> None:
+        super().__init__(source_resolver=source_resolver, which=lambda _name: None)
+        self.stopped = False
+        self._handler: Any = None
+
+    async def start(self, initial_source: AudioSourceInfo, on_change: Any) -> None:
+        self._current_node = initial_source
+        self._handler = on_change
+
+    async def stop(self) -> None:
+        self.stopped = True
+
+    async def trigger_change(self, new_source: AudioSourceInfo) -> None:
+        if self._handler is not None:
+            result = self._handler(new_source)
+            if asyncio.iscoroutine(result):
+                await result
+
+
+def test_source_capture_emits_source_chunks_switches_mic_and_aligns_clock() -> None:
+    config = AudioCaptureConfig(chunk_duration_ms=200)
+    mic_a = AudioSourceInfo(node_id=11, serial="111", node_name="mic.usb", description="USB Mic")
+    mic_b = AudioSourceInfo(node_id=12, serial="222", node_name="mic.bt", description="BT Mic")
+
+    async def run() -> None:
+        chunk_a = _make_pcm_frame_pattern(config.frames_per_chunk, fill_byte=0x21)
+        chunk_b = _make_pcm_frame_pattern(config.frames_per_chunk, fill_byte=0x32)
+        proc_a = _FakePwRecordProcess(("pw-record",), stdout_chunks=[chunk_a])
+        proc_b = _FakePwRecordProcess(("pw-record",), stdout_chunks=[chunk_b])
+        spawned: list[_FakePwRecordProcess] = []
+        monitor_holder: list[_ManualSourceMonitor] = []
+        switch_events: list[tuple[str, str]] = []
+
+        async def fake_exec(*cmd: str, **_kwargs: Any) -> _FakePwRecordProcess:
+            proc = [proc_a, proc_b][len(spawned)]
+            proc.cmd = cmd
+            spawned.append(proc)
+            return proc
+
+        def make_monitor(resolver: Any) -> _ManualSourceMonitor:
+            mon = _ManualSourceMonitor(resolver)
+            monitor_holder.append(mon)
+            return mon
+
+        async def resolver() -> AudioSourceInfo:
+            return mic_a
+
+        import time
+
+        session_start = time.monotonic() - 1.0
+        capture = PipeWireSourceCapture(
+            config,
+            on_source_change=lambda old, new: switch_events.append((old.node_name, new.node_name)),
+            source_resolver=resolver,
+            create_subprocess_exec=fake_exec,  # type: ignore[arg-type]
+            which=lambda _name: "/usr/bin/pw-record",
+            source_monitor_factory=make_monitor,
+            session_start_monotonic=session_start,
+        )
+
+        emitted: list[AudioChunk] = []
+        async with capture:
+            assert capture.current_source == mic_a
+            async for chunk in capture:
+                emitted.append(chunk)
+                if len(emitted) == 1:
+                    await monitor_holder[0].trigger_change(mic_b)
+                elif len(emitted) == 2:
+                    break
+
+        assert len(spawned) == 2
+        assert "-P" not in spawned[0].cmd
+        assert "--target" in spawned[0].cmd and "111" in spawned[0].cmd
+        assert "--target" in spawned[1].cmd and "222" in spawned[1].cmd
+        assert proc_a.terminated and proc_b.terminated
+        assert monitor_holder[0].stopped
+
+        assert emitted[0].source_kind == "source"
+        assert emitted[0].sink_name == "mic.usb"
+        assert emitted[1].source_kind == "source"
+        assert emitted[1].sink_name == "mic.bt"
+        assert emitted[0].timestamp_s >= 0.9
+        assert emitted[1].timestamp_s >= emitted[0].timestamp_s + emitted[0].duration_s
+        assert switch_events == [("mic.usb", "mic.bt")]
+
+    asyncio.run(run())
+
+
+def test_source_capture_restarts_after_unexpected_exit() -> None:
+    config = AudioCaptureConfig(chunk_duration_ms=200)
+    mic = AudioSourceInfo(node_id=11, serial="111", node_name="mic.usb", description="USB Mic")
+
+    async def run() -> None:
+        chunk_data = _make_pcm_frame_pattern(config.frames_per_chunk, fill_byte=0x41)
+        proc_1 = _FakePwRecordProcess(("pw-record",), stdout_chunks=[chunk_data])
+        proc_2 = _FakePwRecordProcess(("pw-record",), stdout_chunks=[chunk_data])
+        procs = [proc_1, proc_2]
+        spawned: list[_FakePwRecordProcess] = []
+
+        async def fake_exec(*cmd: str, **_kwargs: Any) -> _FakePwRecordProcess:
+            proc = procs.pop(0)
+            proc.cmd = cmd
+            spawned.append(proc)
+            return proc
+
+        async def resolver() -> AudioSourceInfo:
+            return mic
+
+        capture = PipeWireSourceCapture(
+            config,
+            source_resolver=resolver,
+            create_subprocess_exec=fake_exec,  # type: ignore[arg-type]
+            which=lambda _name: "/usr/bin/pw-record",
+            source_monitor_factory=_ManualSourceMonitor,
+            max_restart_attempts=2,
+            restart_backoff_s=0.01,
+        )
+
+        emitted: list[AudioChunk] = []
+        async with capture:
+            async for chunk in capture:
+                emitted.append(chunk)
+                if len(emitted) == 1:
+                    proc_1.crash(exit_code=1, stderr_msg=b"mic unplugged")
+                elif len(emitted) == 2:
+                    break
+
+        assert len(spawned) == 2
+        assert len(emitted) == 2
+        assert all(c.source_kind == "source" for c in emitted)
+        assert proc_2.terminated
+
+    asyncio.run(run())

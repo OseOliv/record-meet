@@ -59,7 +59,12 @@ async def start_recording(
     manager = _get_session_manager(request)
     titulo = payload.resolved_title() if payload is not None else None
     save_wav = payload.save_wav if payload is not None else None
-    return await manager.start_recording(titulo=titulo, save_wav=save_wav)
+    capture_mic = payload.capture_mic if payload is not None else None
+    return await manager.start_recording(
+        titulo=titulo,
+        save_wav=save_wav,
+        capture_mic=capture_mic,
+    )
 
 
 @router.post("/api/recordings/stop", response_model=RecordingActionResponse)

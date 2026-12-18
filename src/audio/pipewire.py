@@ -1,4 +1,4 @@
-"""PipeWire default sink resolution, command building and metadata monitoring."""
+"""PipeWire default sink/source resolution, command building and metadata monitoring."""
 
 from __future__ import annotations
 
@@ -13,8 +13,11 @@ from typing import Any
 
 from audio.models import (
     AudioCaptureConfig,
+    AudioNodeInfo,
     AudioSinkInfo,
+    AudioSourceInfo,
     DefaultSinkNotFoundError,
+    DefaultSourceNotFoundError,
     PipeWireError,
     PipeWireUnavailableError,
 )
@@ -22,6 +25,8 @@ from audio.models import (
 SubprocessFactory = Callable[..., Awaitable[asyncio.subprocess.Process]]
 SinkResolver = Callable[[], Awaitable[AudioSinkInfo]]
 SinkChangeHandler = Callable[[AudioSinkInfo], Awaitable[None] | None]
+SourceResolver = Callable[[], Awaitable[AudioSourceInfo]]
+SourceChangeHandler = Callable[[AudioSourceInfo], Awaitable[None] | None]
 
 _WPCTL_ID_RE = re.compile(r"^\s*id\s+(\d+)\s*,")
 _WPCTL_PROP_RE = re.compile(r'^\s*\*?\s*([A-Za-z0-9_.-]+)\s*=\s*"(.*)"\s*$')
@@ -29,10 +34,14 @@ _WPCTL_UNQUOTED_PROP_RE = re.compile(r"^\s*\*?\s*([A-Za-z0-9_.-]+)\s*=\s*(.+?)\s
 _MAX_METADATA_BUFFER_CHARS = 512 * 1024
 
 
-def parse_wpctl_inspect(output: str) -> AudioSinkInfo:
-    """Parse `wpctl inspect @DEFAULT_AUDIO_SINK@` output into an AudioSinkInfo."""
+def _parse_wpctl_inspect_node(
+    output: str,
+    *,
+    expected_media_class: str,
+    not_found_exc: type[PipeWireError],
+) -> tuple[int | None, str | None, str, str]:
     if not output or not output.strip():
-        raise DefaultSinkNotFoundError("wpctl inspect returned empty output.")
+        raise not_found_exc("wpctl inspect returned empty output.")
 
     node_id: int | None = None
     props: dict[str, str] = {}
@@ -54,14 +63,15 @@ def parse_wpctl_inspect(output: str) -> AudioSinkInfo:
             props[unquoted_match.group(1)] = unquoted_match.group(2)
 
     media_class = props.get("media.class", "").strip()
-    if media_class != "Audio/Sink":
-        raise DefaultSinkNotFoundError(
-            f"Resolved PipeWire node is not an Audio/Sink (media.class={media_class!r})."
+    if media_class != expected_media_class:
+        raise not_found_exc(
+            f"Resolved PipeWire node is not an {expected_media_class} "
+            f"(media.class={media_class!r})."
         )
 
     node_name = props.get("node.name", "").strip()
     if not node_name:
-        raise DefaultSinkNotFoundError("wpctl inspect output did not include node.name.")
+        raise not_found_exc("wpctl inspect output did not include node.name.")
 
     description = (
         props.get("node.description", "").strip()
@@ -69,7 +79,16 @@ def parse_wpctl_inspect(output: str) -> AudioSinkInfo:
         or node_name
     )
     serial = props.get("object.serial", "").strip() or None
+    return node_id, serial, node_name, description
 
+
+def parse_wpctl_inspect(output: str) -> AudioSinkInfo:
+    """Parse `wpctl inspect @DEFAULT_AUDIO_SINK@` output into an AudioSinkInfo."""
+    node_id, serial, node_name, description = _parse_wpctl_inspect_node(
+        output,
+        expected_media_class="Audio/Sink",
+        not_found_exc=DefaultSinkNotFoundError,
+    )
     return AudioSinkInfo(
         node_id=node_id,
         serial=serial,
@@ -79,7 +98,23 @@ def parse_wpctl_inspect(output: str) -> AudioSinkInfo:
     )
 
 
-def _extract_sink_name_value(value: Any) -> str | None:
+def parse_wpctl_inspect_source(output: str) -> AudioSourceInfo:
+    """Parse `wpctl inspect @DEFAULT_AUDIO_SOURCE@` output into an AudioSourceInfo."""
+    node_id, serial, node_name, description = _parse_wpctl_inspect_node(
+        output,
+        expected_media_class="Audio/Source",
+        not_found_exc=DefaultSourceNotFoundError,
+    )
+    return AudioSourceInfo(
+        node_id=node_id,
+        serial=serial,
+        node_name=node_name,
+        description=description,
+        media_class="Audio/Source",
+    )
+
+
+def _extract_node_name_value(value: Any) -> str | None:
     if isinstance(value, dict):
         name = value.get("name")
         return name.strip() if isinstance(name, str) and name.strip() else None
@@ -100,12 +135,14 @@ def _extract_sink_name_value(value: Any) -> str | None:
     return None
 
 
-def extract_default_sink_name_from_metadata_events(
+def _extract_default_node_name_from_metadata_events(
     objects: list[dict[str, Any]],
+    *,
+    active_key: str,
+    configured_key: str,
 ) -> str | None:
-    """Extract the default audio sink name from pw-dump metadata objects."""
-    active_sink: str | None = None
-    configured_sink: str | None = None
+    active_node: str | None = None
+    configured_node: str | None = None
 
     for obj in objects:
         if not isinstance(obj, dict):
@@ -125,20 +162,48 @@ def extract_default_sink_name_from_metadata_events(
             if not isinstance(entry, dict):
                 continue
             key = entry.get("key")
-            if key == "default.audio.sink":
-                extracted = _extract_sink_name_value(entry.get("value"))
+            if key == active_key:
+                extracted = _extract_node_name_value(entry.get("value"))
                 if extracted:
-                    active_sink = extracted
-            elif key == "default.configured.audio.sink":
-                extracted = _extract_sink_name_value(entry.get("value"))
+                    active_node = extracted
+            elif key == configured_key:
+                extracted = _extract_node_name_value(entry.get("value"))
                 if extracted:
-                    configured_sink = extracted
+                    configured_node = extracted
 
-    return active_sink or configured_sink
+    return active_node or configured_node
 
 
-def parse_pw_dump_default_sink(raw_json: str) -> AudioSinkInfo:
-    """Parse full `pw-dump` JSON output and resolve the active default Audio/Sink."""
+def extract_default_sink_name_from_metadata_events(
+    objects: list[dict[str, Any]],
+) -> str | None:
+    """Extract the default audio sink name from pw-dump metadata objects."""
+    return _extract_default_node_name_from_metadata_events(
+        objects,
+        active_key="default.audio.sink",
+        configured_key="default.configured.audio.sink",
+    )
+
+
+def extract_default_source_name_from_metadata_events(
+    objects: list[dict[str, Any]],
+) -> str | None:
+    """Extract the default audio source name from pw-dump metadata objects."""
+    return _extract_default_node_name_from_metadata_events(
+        objects,
+        active_key="default.audio.source",
+        configured_key="default.configured.audio.source",
+    )
+
+
+def _parse_pw_dump_default_node(
+    raw_json: str,
+    *,
+    expected_media_class: str,
+    active_key: str,
+    configured_key: str,
+    not_found_exc: type[PipeWireError],
+) -> tuple[int | None, str | None, str, str]:
     try:
         objects = json.loads(raw_json)
     except json.JSONDecodeError as exc:
@@ -147,13 +212,15 @@ def parse_pw_dump_default_sink(raw_json: str) -> AudioSinkInfo:
     if not isinstance(objects, list):
         raise PipeWireError("Unexpected pw-dump JSON structure: expected a JSON array.")
 
-    default_sink_name = extract_default_sink_name_from_metadata_events(objects)
-    if not default_sink_name:
-        raise DefaultSinkNotFoundError(
-            "No default.audio.sink entry found in PipeWire metadata."
-        )
+    default_node_name = _extract_default_node_name_from_metadata_events(
+        objects,
+        active_key=active_key,
+        configured_key=configured_key,
+    )
+    if not default_node_name:
+        raise not_found_exc(f"No {active_key} entry found in PipeWire metadata.")
 
-    matched_non_sink_class: str | None = None
+    matched_other_class: str | None = None
     for obj in objects:
         if not isinstance(obj, dict) or obj.get("type") != "PipeWire:Interface:Node":
             continue
@@ -163,12 +230,12 @@ def parse_pw_dump_default_sink(raw_json: str) -> AudioSinkInfo:
             continue
 
         node_name = str(props.get("node.name", "")).strip()
-        if node_name != default_sink_name:
+        if node_name != default_node_name:
             continue
 
         media_class = str(props.get("media.class", "")).strip()
-        if media_class != "Audio/Sink":
-            matched_non_sink_class = media_class
+        if media_class != expected_media_class:
+            matched_other_class = media_class
             continue
 
         raw_id = obj.get("id")
@@ -181,21 +248,52 @@ def parse_pw_dump_default_sink(raw_json: str) -> AudioSinkInfo:
             or str(props.get("node.nick", "")).strip()
             or node_name
         )
-        return AudioSinkInfo(
-            node_id=node_id,
-            serial=serial,
-            node_name=node_name,
-            description=description,
-            media_class="Audio/Sink",
-        )
+        return node_id, serial, node_name, description
 
-    if matched_non_sink_class is not None:
-        raise DefaultSinkNotFoundError(
-            f"Default target '{default_sink_name}' is not an Audio/Sink "
-            f"(media.class={matched_non_sink_class!r})."
+    if matched_other_class is not None:
+        raise not_found_exc(
+            f"Default target '{default_node_name}' is not an {expected_media_class} "
+            f"(media.class={matched_other_class!r})."
         )
-    raise DefaultSinkNotFoundError(
-        f"Default PipeWire Audio/Sink '{default_sink_name}' was not found among active nodes."
+    raise not_found_exc(
+        f"Default PipeWire {expected_media_class} '{default_node_name}' "
+        "was not found among active nodes."
+    )
+
+
+def parse_pw_dump_default_sink(raw_json: str) -> AudioSinkInfo:
+    """Parse full `pw-dump` JSON output and resolve the active default Audio/Sink."""
+    node_id, serial, node_name, description = _parse_pw_dump_default_node(
+        raw_json,
+        expected_media_class="Audio/Sink",
+        active_key="default.audio.sink",
+        configured_key="default.configured.audio.sink",
+        not_found_exc=DefaultSinkNotFoundError,
+    )
+    return AudioSinkInfo(
+        node_id=node_id,
+        serial=serial,
+        node_name=node_name,
+        description=description,
+        media_class="Audio/Sink",
+    )
+
+
+def parse_pw_dump_default_source(raw_json: str) -> AudioSourceInfo:
+    """Parse full `pw-dump` JSON output and resolve the active default Audio/Source."""
+    node_id, serial, node_name, description = _parse_pw_dump_default_node(
+        raw_json,
+        expected_media_class="Audio/Source",
+        active_key="default.audio.source",
+        configured_key="default.configured.audio.source",
+        not_found_exc=DefaultSourceNotFoundError,
+    )
+    return AudioSourceInfo(
+        node_id=node_id,
+        serial=serial,
+        node_name=node_name,
+        description=description,
+        media_class="Audio/Source",
     )
 
 
@@ -215,6 +313,36 @@ def build_pw_record_command(sink: AudioSinkInfo, config: AudioCaptureConfig) -> 
         target,
         "-P",
         '{"stream.capture.sink": true}',
+        "--rate",
+        str(config.sample_rate),
+        "--channels",
+        str(config.channels),
+        "--format",
+        "s16",
+        "--latency",
+        f"{config.latency_ms}ms",
+        "-",
+    ]
+
+
+def build_pw_record_source_command(
+    source: AudioSourceInfo,
+    config: AudioCaptureConfig,
+) -> list[str]:
+    """Build the pw-record CLI invocation for raw s16le stdout capture of an Audio/Source."""
+    if source.media_class != "Audio/Source":
+        raise DefaultSourceNotFoundError(
+            "Refusing to capture non-Audio/Source PipeWire node "
+            f"(media.class={source.media_class!r})."
+        )
+    target = source.target_spec.strip()
+    if not target:
+        raise ValueError("AudioSourceInfo.target_spec must be a non-empty string.")
+
+    return [
+        config.pw_record_bin,
+        "--target",
+        target,
         "--rate",
         str(config.sample_rate),
         "--channels",
@@ -292,15 +420,19 @@ async def _run_command_capture(
     )
 
 
-async def resolve_default_sink(
+async def _resolve_default_node[NodeT: AudioNodeInfo](
     *,
+    wpctl_target: str,
+    media_label: str,
+    parse_wpctl: Callable[[str], NodeT],
+    parse_pw_dump: Callable[[str], NodeT],
+    not_found_exc: type[PipeWireError],
     wpctl_bin: str = "wpctl",
     pw_dump_bin: str = "pw-dump",
     timeout_s: float = 3.0,
     which: Callable[[str], str | None] = shutil.which,
     create_subprocess_exec: SubprocessFactory = asyncio.create_subprocess_exec,
-) -> AudioSinkInfo:
-    """Resolve the active PipeWire default Audio/Sink via wpctl with pw-dump fallback."""
+) -> NodeT:
     wpctl_resolved = which(wpctl_bin)
     pw_dump_resolved = which(pw_dump_bin)
 
@@ -314,16 +446,16 @@ async def resolve_default_sink(
     if wpctl_resolved is not None:
         try:
             returncode, stdout, stderr = await _run_command_capture(
-                [wpctl_bin, "inspect", "@DEFAULT_AUDIO_SINK@"],
+                [wpctl_bin, "inspect", wpctl_target],
                 timeout_s=timeout_s,
                 create_subprocess_exec=create_subprocess_exec,
             )
             if returncode == 0:
-                return parse_wpctl_inspect(stdout)
+                return parse_wpctl(stdout)
             wpctl_error = PipeWireUnavailableError(
                 f"wpctl inspect failed (exit {returncode}): {stderr or 'no stderr output'}"
             )
-        except DefaultSinkNotFoundError as exc:
+        except not_found_exc as exc:
             wpctl_error = exc
         except PipeWireUnavailableError as exc:
             wpctl_error = exc
@@ -339,56 +471,105 @@ async def resolve_default_sink(
                 f"PipeWire daemon appears unavailable; pw-dump exited with {returncode}: "
                 f"{stderr or 'no stderr output'}"
             )
-        return parse_pw_dump_default_sink(stdout)
+        return parse_pw_dump(stdout)
 
     if isinstance(wpctl_error, PipeWireError):
         raise wpctl_error
-    raise PipeWireUnavailableError("Unable to resolve default PipeWire Audio/Sink.")
+    raise PipeWireUnavailableError(f"Unable to resolve default PipeWire {media_label}.")
 
 
-def _sink_changed(current: AudioSinkInfo, candidate: AudioSinkInfo) -> bool:
+async def resolve_default_sink(
+    *,
+    wpctl_bin: str = "wpctl",
+    pw_dump_bin: str = "pw-dump",
+    timeout_s: float = 3.0,
+    which: Callable[[str], str | None] = shutil.which,
+    create_subprocess_exec: SubprocessFactory = asyncio.create_subprocess_exec,
+) -> AudioSinkInfo:
+    """Resolve the active PipeWire default Audio/Sink via wpctl with pw-dump fallback."""
+    return await _resolve_default_node(
+        wpctl_target="@DEFAULT_AUDIO_SINK@",
+        media_label="Audio/Sink",
+        parse_wpctl=parse_wpctl_inspect,
+        parse_pw_dump=parse_pw_dump_default_sink,
+        not_found_exc=DefaultSinkNotFoundError,
+        wpctl_bin=wpctl_bin,
+        pw_dump_bin=pw_dump_bin,
+        timeout_s=timeout_s,
+        which=which,
+        create_subprocess_exec=create_subprocess_exec,
+    )
+
+
+async def resolve_default_source(
+    *,
+    wpctl_bin: str = "wpctl",
+    pw_dump_bin: str = "pw-dump",
+    timeout_s: float = 3.0,
+    which: Callable[[str], str | None] = shutil.which,
+    create_subprocess_exec: SubprocessFactory = asyncio.create_subprocess_exec,
+) -> AudioSourceInfo:
+    """Resolve the active PipeWire default Audio/Source via wpctl with pw-dump fallback."""
+    return await _resolve_default_node(
+        wpctl_target="@DEFAULT_AUDIO_SOURCE@",
+        media_label="Audio/Source",
+        parse_wpctl=parse_wpctl_inspect_source,
+        parse_pw_dump=parse_pw_dump_default_source,
+        not_found_exc=DefaultSourceNotFoundError,
+        wpctl_bin=wpctl_bin,
+        pw_dump_bin=pw_dump_bin,
+        timeout_s=timeout_s,
+        which=which,
+        create_subprocess_exec=create_subprocess_exec,
+    )
+
+
+def _node_changed(current: AudioNodeInfo, candidate: AudioNodeInfo) -> bool:
     return (
         candidate.node_name != current.node_name
         or candidate.target_spec != current.target_spec
     )
 
 
-class DefaultSinkMonitor:
-    """Monitor PipeWire default Audio/Sink changes via pw-dump metadata + periodic polling."""
+class _DefaultNodeMonitor[NodeT: AudioNodeInfo]:
+    """Generic PipeWire default node monitor via pw-dump metadata + periodic polling."""
 
     def __init__(
         self,
         *,
-        sink_resolver: SinkResolver,
+        node_resolver: Callable[[], Awaitable[NodeT]],
+        metadata_extractor: Callable[[list[dict[str, Any]]], str | None],
+        task_prefix: str,
         pw_dump_bin: str = "pw-dump",
         poll_interval_s: float = 1.0,
         stop_timeout_s: float = 2.0,
         which: Callable[[str], str | None] = shutil.which,
         create_subprocess_exec: SubprocessFactory = asyncio.create_subprocess_exec,
     ) -> None:
-        self._sink_resolver = sink_resolver
+        self._node_resolver = node_resolver
+        self._metadata_extractor = metadata_extractor
+        self._task_prefix = task_prefix
         self._pw_dump_bin = pw_dump_bin
         self._poll_interval_s = poll_interval_s
         self._stop_timeout_s = stop_timeout_s
         self._which = which
         self._create_subprocess_exec = create_subprocess_exec
 
-        self._current_sink: AudioSinkInfo | None = None
-        self._on_change: SinkChangeHandler | None = None
+        self._current_node: NodeT | None = None
+        self._on_change: Callable[[NodeT], Awaitable[None] | None] | None = None
         self._process: asyncio.subprocess.Process | None = None
         self._tasks: list[asyncio.Task[None]] = []
         self._stop_event = asyncio.Event()
         self._notify_lock = asyncio.Lock()
 
-    async def start(
+    async def _start_monitoring(
         self,
-        initial_sink: AudioSinkInfo,
-        on_change: SinkChangeHandler,
+        initial_node: NodeT,
+        on_change: Callable[[NodeT], Awaitable[None] | None],
     ) -> None:
-        """Start background monitoring tasks for default sink changes."""
         if self._tasks:
             return
-        self._current_sink = initial_sink
+        self._current_node = initial_node
         self._on_change = on_change
         self._stop_event.clear()
 
@@ -396,13 +577,13 @@ class DefaultSinkMonitor:
             self._tasks.append(
                 asyncio.create_task(
                     self._monitor_pw_dump_metadata(),
-                    name="pipewire-metadata-monitor",
+                    name=f"{self._task_prefix}-metadata-monitor",
                 )
             )
         self._tasks.append(
             asyncio.create_task(
-                self._poll_default_sink(),
-                name="pipewire-sink-poller",
+                self._poll_default_node(),
+                name=f"{self._task_prefix}-poller",
             )
         )
 
@@ -421,13 +602,13 @@ class DefaultSinkMonitor:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def _notify_if_changed(self, candidate: AudioSinkInfo) -> None:
+    async def _notify_if_changed(self, candidate: NodeT) -> None:
         async with self._notify_lock:
-            if self._stop_event.is_set() or self._current_sink is None:
+            if self._stop_event.is_set() or self._current_node is None:
                 return
-            if not _sink_changed(self._current_sink, candidate):
+            if not _node_changed(self._current_node, candidate):
                 return
-            self._current_sink = candidate
+            self._current_node = candidate
             handler = self._on_change
 
         if handler is not None:
@@ -435,12 +616,12 @@ class DefaultSinkMonitor:
             if asyncio.iscoroutine(result) or isinstance(result, Awaitable):
                 await result
 
-    async def _handle_metadata_sink_name(self, sink_name: str) -> None:
-        current = self._current_sink
-        if current is None or sink_name == current.node_name:
+    async def _handle_metadata_node_name(self, node_name: str) -> None:
+        current = self._current_node
+        if current is None or node_name == current.node_name:
             return
         try:
-            resolved = await self._sink_resolver()
+            resolved = await self._node_resolver()
         except PipeWireError:
             return
         await self._notify_if_changed(resolved)
@@ -496,9 +677,9 @@ class DefaultSinkMonitor:
 
                     buffer = stripped[end_index:]
                     if isinstance(decoded, list):
-                        sink_name = extract_default_sink_name_from_metadata_events(decoded)
-                        if sink_name:
-                            await self._handle_metadata_sink_name(sink_name)
+                        node_name = self._metadata_extractor(decoded)
+                        if node_name:
+                            await self._handle_metadata_node_name(node_name)
         except asyncio.CancelledError:
             raise
         finally:
@@ -506,7 +687,7 @@ class DefaultSinkMonitor:
                 self._process = None
             await terminate_process(process, timeout_s=self._stop_timeout_s)
 
-    async def _poll_default_sink(self) -> None:
+    async def _poll_default_node(self) -> None:
         try:
             while not self._stop_event.is_set():
                 try:
@@ -521,9 +702,75 @@ class DefaultSinkMonitor:
                 if self._stop_event.is_set():
                     break
                 try:
-                    resolved = await self._sink_resolver()
+                    resolved = await self._node_resolver()
                 except PipeWireError:
                     continue
                 await self._notify_if_changed(resolved)
         except asyncio.CancelledError:
             raise
+
+
+class DefaultSinkMonitor(_DefaultNodeMonitor[AudioSinkInfo]):
+    """Monitor PipeWire default Audio/Sink changes via pw-dump metadata + periodic polling."""
+
+    def __init__(
+        self,
+        *,
+        sink_resolver: SinkResolver,
+        pw_dump_bin: str = "pw-dump",
+        poll_interval_s: float = 1.0,
+        stop_timeout_s: float = 2.0,
+        which: Callable[[str], str | None] = shutil.which,
+        create_subprocess_exec: SubprocessFactory = asyncio.create_subprocess_exec,
+    ) -> None:
+        super().__init__(
+            node_resolver=sink_resolver,
+            metadata_extractor=extract_default_sink_name_from_metadata_events,
+            task_prefix="pipewire-sink",
+            pw_dump_bin=pw_dump_bin,
+            poll_interval_s=poll_interval_s,
+            stop_timeout_s=stop_timeout_s,
+            which=which,
+            create_subprocess_exec=create_subprocess_exec,
+        )
+
+    async def start(
+        self,
+        initial_sink: AudioSinkInfo,
+        on_change: SinkChangeHandler,
+    ) -> None:
+        """Start background monitoring tasks for default sink changes."""
+        await self._start_monitoring(initial_sink, on_change)
+
+
+class DefaultSourceMonitor(_DefaultNodeMonitor[AudioSourceInfo]):
+    """Monitor PipeWire default Audio/Source changes via pw-dump metadata + periodic polling."""
+
+    def __init__(
+        self,
+        *,
+        source_resolver: SourceResolver,
+        pw_dump_bin: str = "pw-dump",
+        poll_interval_s: float = 1.0,
+        stop_timeout_s: float = 2.0,
+        which: Callable[[str], str | None] = shutil.which,
+        create_subprocess_exec: SubprocessFactory = asyncio.create_subprocess_exec,
+    ) -> None:
+        super().__init__(
+            node_resolver=source_resolver,
+            metadata_extractor=extract_default_source_name_from_metadata_events,
+            task_prefix="pipewire-source",
+            pw_dump_bin=pw_dump_bin,
+            poll_interval_s=poll_interval_s,
+            stop_timeout_s=stop_timeout_s,
+            which=which,
+            create_subprocess_exec=create_subprocess_exec,
+        )
+
+    async def start(
+        self,
+        initial_source: AudioSourceInfo,
+        on_change: SourceChangeHandler,
+    ) -> None:
+        """Start background monitoring tasks for default source changes."""
+        await self._start_monitoring(initial_source, on_change)

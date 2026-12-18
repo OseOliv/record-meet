@@ -1,51 +1,73 @@
 """Audio capture module (PipeWire / pw-record)."""
 
-from audio.capture import PipeWireAudioCapture
+from audio.capture import PipeWireAudioCapture, PipeWireSourceCapture
 from audio.models import (
     AudioCaptureConfig,
     AudioChunk,
+    AudioNodeInfo,
     AudioSinkInfo,
+    AudioSourceInfo,
     DefaultSinkNotFoundError,
+    DefaultSourceNotFoundError,
     PipeWireError,
     PipeWireUnavailableError,
 )
 from audio.pipewire import (
     DefaultSinkMonitor,
+    DefaultSourceMonitor,
     build_pw_record_command,
+    build_pw_record_source_command,
     extract_default_sink_name_from_metadata_events,
+    extract_default_source_name_from_metadata_events,
     parse_pw_dump_default_sink,
+    parse_pw_dump_default_source,
     parse_wpctl_inspect,
+    parse_wpctl_inspect_source,
     resolve_default_sink,
+    resolve_default_source,
 )
 from audio.processing import (
     PCM_S16_SAMPLE_WIDTH,
     TARGET_SAMPLE_RATE,
     downmix_to_mono,
+    mix_pcm_s16le,
     pcm_s16le_to_float32,
     pcm_s16le_to_mono_16k,
     resample_mono,
 )
-from audio.wav_writer import WavStreamWriter
+from audio.wav_writer import DualStreamWavMixer, WavStreamWriter
 
 __all__ = [
     "AudioCaptureConfig",
     "AudioChunk",
+    "AudioNodeInfo",
     "AudioSinkInfo",
+    "AudioSourceInfo",
     "DefaultSinkMonitor",
     "DefaultSinkNotFoundError",
+    "DefaultSourceMonitor",
+    "DefaultSourceNotFoundError",
+    "DualStreamWavMixer",
     "PCM_S16_SAMPLE_WIDTH",
     "PipeWireAudioCapture",
     "PipeWireError",
+    "PipeWireSourceCapture",
     "PipeWireUnavailableError",
     "TARGET_SAMPLE_RATE",
     "WavStreamWriter",
     "build_pw_record_command",
+    "build_pw_record_source_command",
     "downmix_to_mono",
     "extract_default_sink_name_from_metadata_events",
+    "extract_default_source_name_from_metadata_events",
+    "mix_pcm_s16le",
     "parse_pw_dump_default_sink",
+    "parse_pw_dump_default_source",
     "parse_wpctl_inspect",
+    "parse_wpctl_inspect_source",
     "pcm_s16le_to_float32",
     "pcm_s16le_to_mono_16k",
     "resample_mono",
     "resolve_default_sink",
+    "resolve_default_source",
 ]

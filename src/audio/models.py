@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
@@ -27,9 +27,13 @@ class DefaultSinkNotFoundError(PipeWireError):
     """Raised when no valid default PipeWire Audio/Sink can be resolved."""
 
 
+class DefaultSourceNotFoundError(PipeWireError):
+    """Raised when no valid default PipeWire Audio/Source can be resolved."""
+
+
 @dataclass(frozen=True)
-class AudioSinkInfo:
-    """Metadata describing a resolved PipeWire Audio/Sink."""
+class AudioNodeInfo:
+    """Base metadata describing a resolved PipeWire audio node."""
 
     node_id: int | None
     serial: str | None
@@ -43,6 +47,20 @@ class AudioSinkInfo:
         if self.serial and self.serial.strip():
             return self.serial.strip()
         return self.node_name
+
+
+@dataclass(frozen=True)
+class AudioSinkInfo(AudioNodeInfo):
+    """Metadata describing a resolved PipeWire Audio/Sink."""
+
+    media_class: str = "Audio/Sink"
+
+
+@dataclass(frozen=True)
+class AudioSourceInfo(AudioNodeInfo):
+    """Metadata describing a resolved PipeWire Audio/Source."""
+
+    media_class: str = "Audio/Source"
 
 
 @dataclass(frozen=True)
@@ -159,6 +177,7 @@ class AudioChunk:
     timestamp_s: float
     duration_s: float
     sink_name: str
+    source_kind: Literal["sink", "source"] = "sink"
 
     def to_mono_16k(self) -> np.ndarray:
         """Convert this chunk to a 1D float32 mono 16 kHz array in [-1.0, 1.0]."""
