@@ -69,12 +69,24 @@ def _print_summary(settings: Settings, report: PreflightReport, stream: TextIO) 
             print(f"          Hint: {check.hint}", file=stream)
 
 
+def _run_server(settings: Settings) -> int:
+    """Create the FastAPI application and run it locally with Uvicorn."""
+    import uvicorn
+
+    from web.app import create_app
+
+    app = create_app(settings)
+    uvicorn.run(app, host=settings.host, port=settings.port)
+    return 0
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
     settings_factory: Callable[[], Settings] = Settings,
     preflight_runner: Callable[[Settings], PreflightReport] = run_preflight,
     cuda_bootstrapper: Callable[[], object] = bootstrap_cuda_libraries,
+    server_runner: Callable[[Settings], int] | None = None,
     stream: TextIO | None = None,
 ) -> int:
     """CLI entrypoint returning process exit code."""
@@ -109,10 +121,11 @@ def main(
         return 0
 
     print(
-        "\nPreflight passed. Server and capture pipeline are scheduled for upcoming issues.",
+        f"\nPreflight passed. Starting local server at http://{settings.host}:{settings.port}",
         file=out,
     )
-    return 0
+    runner = server_runner or _run_server
+    return runner(settings)
 
 
 if __name__ == "__main__":  # pragma: no cover
