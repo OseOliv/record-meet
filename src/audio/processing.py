@@ -86,3 +86,64 @@ def pcm_s16le_to_mono_16k(
     float_samples = pcm_s16le_to_float32(pcm_bytes, channels=channels)
     mono = downmix_to_mono(float_samples)
     return resample_mono(mono, source_rate=sample_rate, target_rate=target_rate)
+
+
+def mix_pcm_s16le(
+    primary_pcm: bytes,
+    secondary_pcm: bytes,
+    *,
+    channels: int = 2,
+    secondary_channels: int | None = None,
+) -> bytes:
+    """Mix two raw s16le PCM buffers with saturation clipping to int16 bounds."""
+    if channels <= 0:
+        raise ValueError(f"channels must be positive, got {channels}")
+    sec_channels = channels if secondary_channels is None else secondary_channels
+    if sec_channels <= 0:
+        raise ValueError(f"secondary_channels must be positive, got {sec_channels}")
+
+    primary_frame_size = channels * PCM_S16_SAMPLE_WIDTH
+    if len(primary_pcm) % primary_frame_size != 0:
+        raise ValueError(
+            f"Primary PCM buffer length ({len(primary_pcm)} bytes) is not aligned to "
+            f"frame size ({primary_frame_size} bytes for {channels} channels)."
+        )
+
+    secondary_frame_size = sec_channels * PCM_S16_SAMPLE_WIDTH
+    if len(secondary_pcm) % secondary_frame_size != 0:
+        raise ValueError(
+            f"Secondary PCM buffer length ({len(secondary_pcm)} bytes) is not aligned to "
+            f"frame size ({secondary_frame_size} bytes for {sec_channels} channels)."
+        )
+
+    if sec_channels != channels and sec_channels != 1:
+        raise ValueError(
+            f"Cannot mix secondary_channels={sec_channels} into channels={channels}; "
+            "only matching channel counts or mono upmix are supported."
+        )
+
+    if not primary_pcm and not secondary_pcm:
+        return b""
+
+    primary_arr = (
+        np.frombuffer(primary_pcm, dtype="<i2").reshape(-1, channels)
+        if primary_pcm
+        else np.empty((0, channels), dtype="<i2")
+    )
+    secondary_arr = (
+        np.frombuffer(secondary_pcm, dtype="<i2").reshape(-1, sec_channels)
+        if secondary_pcm
+        else np.empty((0, sec_channels), dtype="<i2")
+    )
+    if sec_channels == 1 and channels > 1:
+        secondary_arr = np.repeat(secondary_arr, channels, axis=1)
+
+    target_frames = max(primary_arr.shape[0], secondary_arr.shape[0])
+    mixed = np.zeros((target_frames, channels), dtype=np.int32)
+    if primary_arr.shape[0] > 0:
+        mixed[: primary_arr.shape[0]] += primary_arr.astype(np.int32)
+    if secondary_arr.shape[0] > 0:
+        mixed[: secondary_arr.shape[0]] += secondary_arr.astype(np.int32)
+
+    np.clip(mixed, -32768, 32767, out=mixed)
+    return mixed.astype("<i2").tobytes()

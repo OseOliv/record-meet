@@ -34,6 +34,8 @@ class Settings(BaseSettings):
     database_url: SecretStr | None = None
     data_dir: Path = Path("./data")
     save_wav: bool = False
+    capture_mic: bool = False
+    mic_speaker_name: str = Field(default="Você", min_length=1)
     hf_token: SecretStr | None = None
     diarization_model: str = Field(default="pyannote/speaker-diarization-3.1", min_length=1)
     diarization_embedding_model: str | None = None
@@ -46,7 +48,13 @@ class Settings(BaseSettings):
             return value.strip().lower()
         return value
 
-    @field_validator("host", "whisper_language", "diarization_model", mode="before")
+    @field_validator(
+        "host",
+        "whisper_language",
+        "diarization_model",
+        "mic_speaker_name",
+        mode="before",
+    )
     @classmethod
     def _strip_required_str(cls, value: Any) -> Any:
         if isinstance(value, str):
@@ -143,6 +151,8 @@ class Settings(BaseSettings):
             "port": str(self.port),
             "data_dir": str(self.data_dir),
             "save_wav": str(self.save_wav).lower(),
+            "capture_mic": str(self.capture_mic).lower(),
+            "mic_speaker_name": self.mic_speaker_name,
             "hf_token": "configured" if self.has_hf_token else "not set",
             "database_url": "configured" if self.has_database_url else "not set",
         }

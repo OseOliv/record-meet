@@ -337,3 +337,79 @@ def test_shutdown_stops_active_recording_cleanly() -> None:
 
     # Exiting TestClient triggers lifespan shutdown which must stop the capture.
     assert started_captures[0].stopped is True
+
+
+def test_api_start_recording_with_capture_mic_and_export() -> None:
+    from test_web_session import _FakeSourceCapture
+
+    sink_chunk = AudioChunk(
+        pcm_s16le=b"\x00\x00" * 1600,
+        sample_rate=16000,
+        channels=1,
+        sample_width=2,
+        sequence=0,
+        timestamp_s=5.0,
+        duration_s=1.0,
+        sink_name="alsa_output.default",
+        source_kind="sink",
+    )
+    mic_chunk = AudioChunk(
+        pcm_s16le=b"\x00\x00" * 1600,
+        sample_rate=16000,
+        channels=1,
+        sample_width=2,
+        sequence=0,
+        timestamp_s=2.0,
+        duration_s=1.0,
+        sink_name="alsa_input.usb-mic",
+        source_kind="source",
+    )
+
+    settings = Settings(_env_file=None, device="cpu", mic_speaker_name="Você")
+    repo = InMemoryMeetingRepository()
+    manager = RecordingSessionManager(
+        settings,
+        repository=repo,  # type: ignore[arg-type]
+        capture_factory=lambda cfg, cb: _FakeCapture(cfg, cb, chunks_to_emit=[sink_chunk]),
+        source_capture_factory=lambda cfg, cb: _FakeSourceCapture(
+            cfg, cb, chunks_to_emit=[mic_chunk]
+        ),
+        transcriber_factory=lambda _c, _w: _FakeStreamingTranscriber(),
+        diarization_session_factory=lambda c, _d, vd, st: SpeakerDiarizationSession(
+            c, diarizer=_FakeDiarizer(c), on_voice_detected=vd, on_status=st
+        ),
+    )
+    app = create_app(settings, session_manager=manager, auto_migrate=False)
+    with TestClient(app) as client:
+        status_body = client.get("/api/status").json()
+        assert status_body["capture_mic_default"] is False
+        assert status_body["capture_mic"] is False
+        assert status_body["mic_status"] == "disabled"
+        assert status_body["source"] is None
+        assert status_body["mic_speaker_name"] == "Você"
+
+        start_resp = client.post(
+            "/api/recordings/start",
+            json={"titulo": "Com Microfone", "capture_mic": True},
+        )
+        assert start_resp.status_code == 200
+        start_body = start_resp.json()
+        assert start_body["status"]["capture_mic"] is True
+        assert start_body["status"]["mic_status"] == "active"
+        assert start_body["status"]["source"]["node_name"] == "alsa_input.usb-mic"
+        meeting_id = start_body["meeting"]["id"]
+
+        stop_resp = client.post("/api/recordings/stop")
+        assert stop_resp.status_code == 200
+
+        txt_resp = client.get(f"/api/meetings/{meeting_id}/export?format=txt")
+        assert txt_resp.status_code == 200
+        lines = [line for line in txt_resp.text.splitlines() if line.startswith("[")]
+        assert len(lines) == 2
+        assert lines[0].startswith("[00:02] Você:")
+        assert lines[1].startswith("[00:05] Voz 1:")
+
+        md_resp = client.get(f"/api/meetings/{meeting_id}/export?format=md")
+        assert md_resp.status_code == 200
+        assert "[00:02] **Você**:" in md_resp.text
+        assert "[00:05] **Voz 1**:" in md_resp.text

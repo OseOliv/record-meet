@@ -542,6 +542,13 @@ select {
   gap: 12px 16px;
 }
 
+.controls-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+}
+
 .controls-actions {
   display: flex;
   gap: 8px;

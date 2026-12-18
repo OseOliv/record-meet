@@ -24,22 +24,27 @@ Gravador e transcritor de reuniões **100% local** para Linux, com captura de á
 
 ## Visão Geral e Arquitetura
 
-O sistema captura exclusivamente o monitor da saída de áudio padrão do sistema operacional no PipeWire, segmenta a fala em tempo real, transcreve, associa segmentos às vozes detectadas e transmite os resultados para uma interface web local (HTML/CSS/JS vanilla, sem etapa de build e sem CDN externa).
+O sistema captura o monitor da saída de áudio padrão do sistema operacional no PipeWire (`Audio/Sink`) e, opcionalmente, o microfone padrão (`Audio/Source`) em paralelo como um segundo stream independente. As falas da saída do sistema passam por Silero VAD + `faster-whisper` + diarização `pyannote.audio`, enquanto as falas do microfone compartilham a mesma instância do `faster-whisper` e recebem diretamente o rótulo configurável (`MIC_SPEAKER_NAME`, padrão `Você`) sem passar pela diarização. Os segmentos dos dois streams são unificados cronologicamente por `t_ini` no PostgreSQL, na interface web local (HTML/CSS/JS vanilla, sem etapa de build e sem CDN externa) e na exportação `.txt`/`.md`.
 
 ```mermaid
 flowchart LR
-    PW["PipeWire (pw-record / wpctl / pw-dump)<br/>Monitor do Audio/Sink padrão<br/>48 kHz estéreo -> 16 kHz mono"]
-    WAV["Gravação .wav opcional<br/>DATA_DIR/recordings/"]
-    VAD["Silero VAD + faster-whisper<br/>Janelas 2.0-5.0 s (overlap 0.5 s)"]
+    PWS["PipeWire (Audio/Sink)<br/>Monitor da saída padrão<br/>48 kHz estéreo -> 16 kHz mono"]
+    PWM["PipeWire (Audio/Source, opcional)<br/>Microfone padrão<br/>48 kHz estéreo -> 16 kHz mono"]
+    WAV["Gravação .wav opcional<br/>(mixado quando mic ativo)<br/>DATA_DIR/recordings/"]
+    VADS["Silero VAD + faster-whisper<br/>(instância compartilhada)"]
+    VADM["Silero VAD + faster-whisper<br/>(rótulo direto: MIC_SPEAKER_NAME)"]
     DIAR["pyannote.audio<br/>Embeddings + matching por cosseno"]
     WEB["FastAPI + WebSocket (/ws)<br/>UI local em 127.0.0.1:8000"]
-    DB["PostgreSQL 16<br/>SQLAlchemy + Alembic"]
+    DB["PostgreSQL 16<br/>SQLAlchemy + Alembic<br/>Unificação cronológica (t_ini)"]
     EXP["Exportação .txt / .md"]
 
-    PW -.-> WAV
-    PW --> VAD
-    VAD --> DIAR
+    PWS -.-> WAV
+    PWM -.-> WAV
+    PWS --> VADS
+    VADS --> DIAR
     DIAR --> WEB
+    PWM --> VADM
+    VADM --> WEB
     WEB --> DB
     DB --> EXP
 ```
@@ -147,6 +152,8 @@ O arquivo `.env` já está listado no `.gitignore` e **nunca deve ser versionado
 | `PORT` | `8000` | Porta do servidor web local. |
 | `DATA_DIR` | `./data` | Diretório local para arquivos gerados (como gravações `.wav` opcionais). |
 | `SAVE_WAV` | `false` | Define se o áudio bruto `.wav` é salvo por padrão ao gravar. |
+| `CAPTURE_MIC` | `false` | Define se o microfone padrão do PipeWire (`Audio/Source`) é capturado por padrão em paralelo com a saída do sistema. |
+| `MIC_SPEAKER_NAME` | `Você` | Nome do falante atribuído diretamente às falas capturadas pelo microfone. |
 
 ---
 
@@ -245,10 +252,11 @@ A interface web local é organizada em três abas: **Ao vivo**, **Reuniões** e 
 ### 1. Gravar e acompanhar em tempo real (aba **Ao vivo**)
 
 1. Opcionalmente informe um **título** para a reunião.
-2. Marque **Salvar áudio (.wav)** caso queira gravar o áudio capturado em disco (salvo em `DATA_DIR/recordings/recording-YYYYMMDD-HHMMSS-<id>.wav`).
-3. Clique em **Gravar**. O topo da interface exibe o status da gravação, cronômetro, modo ativo (`GPU`/`CPU`), dispositivo de áudio monitorado e estado da conexão WebSocket.
-4. O `record-meet` captura o monitor do `Audio/Sink` padrão do PipeWire em 48 kHz estéreo (`s16le`), converte para 16 kHz mono (`float32`) e acompanha automaticamente trocas do dispositivo de saída padrão (por exemplo, ao trocar de fone para caixa de som).
-5. As falas aparecem em tempo real no formato `[mm:ss] Nome: fala`. Ao finalizar, clique em **Parar**.
+2. Marque **Salvar áudio (.wav)** caso queira gravar o áudio capturado em disco (salvo em `DATA_DIR/recordings/recording-YYYYMMDD-HHMMSS-<id>.wav`; quando o microfone também estiver ativo, os dois streams são mixados no mesmo arquivo `.wav`).
+3. Marque **Incluir microfone** se desejar capturar também o microfone padrão do PipeWire (`Audio/Source`) em paralelo com o áudio da chamada. As falas do seu microfone são transcritas e identificadas diretamente com o nome definido em `MIC_SPEAKER_NAME` (padrão `Você`), sem exigir identificação manual no painel **Vozes detectadas**.
+4. Clique em **Gravar**. O topo da interface exibe o status da gravação, cronômetro, modo ativo (`GPU`/`CPU`), dispositivo de áudio monitorado, microfone ativo (quando habilitado) e estado da conexão WebSocket.
+5. O `record-meet` captura o monitor do `Audio/Sink` padrão (e opcionalmente o `Audio/Source` padrão) em 48 kHz estéreo (`s16le`), converte para 16 kHz mono (`float32`) e acompanha automaticamente trocas de dispositivo padrão no PipeWire. Caso nenhum microfone esteja disponível, a gravação segue normalmente apenas com o áudio do sistema e exibe um aviso recuperável na interface.
+6. As falas aparecem em tempo real no formato `[mm:ss] Nome: fala`, unificadas em ordem cronológica. Ao finalizar, clique em **Parar**.
 
 ### 2. Nomear vozes detectadas ("Quem é este?")
 
@@ -280,7 +288,7 @@ O matching incremental de vozes usa **similaridade de cosseno** (intervalo váli
 ## Limitações Conhecidas, Privacidade e Alternativas
 
 - **Consentimento obrigatório dos participantes:** nunca grave reuniões sem avisar e obter permissão das pessoas envolvidas.
-- **Captura apenas a saída de áudio do sistema:** o `record-meet` grava somente o monitor do `Audio/Sink` padrão do PipeWire. **Ele não captura o microfone local**, portanto a sua própria voz não entra na gravação nem na transcrição.
+- **Captura de microfone (opt-in) e eco acústico:** a captura do microfone vem desativada por padrão (`CAPTURE_MIC=false`) por privacidade e para evitar eco. Ao habilitar **Incluir microfone** usando caixas de som sem cancelamento de eco, a voz dos outros participantes pode vazar pelo microfone e ser transcrita duplicada; recomenda-se usar **fone de ouvido / headset** ou o cancelamento de eco (AEC) do sistema/navegador.
 - **Falas sobrepostas em canal único:** como todo o áudio da chamada chega mixado em um único canal de saída, falas simultâneas degradam a qualidade da transcrição e da diarização.
 - **Vozes muito parecidas:** em chamadas longas ou com áudio comprimido, vozes com timbre semelhante podem ocasionalmente ser confundidas; ajustar `DIARIZATION_SIMILARITY_THRESHOLD` ajuda a equilibrar esse comportamento.
 - **Alternativa quando você precisa de nomes reais automáticos da plataforma:** se o seu fluxo exige identificar automaticamente o nome de cada participante direto do Google Meet, Zoom ou Teams (ou capturar faixas separadas), considere usar um **bot de reunião self-hosted** como o **Vexa**. O *trade-off* explícito dessa abordagem é que um robô entra visivelmente como participante na chamada, ao contrário do `record-meet`, que opera de forma totalmente local na sua máquina.

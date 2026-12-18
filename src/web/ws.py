@@ -12,7 +12,7 @@ from fastapi import WebSocket
 from diarization.models import VoiceDetectedEvent
 from storage.models import SegmentRecord
 from transcription.models import format_timestamp_mmss
-from web.schemas import RecordingState, SinkInfoResponse, StatusResponse
+from web.schemas import RecordingState, SinkInfoResponse, SourceInfoResponse, StatusResponse
 
 logger = logging.getLogger(__name__)
 
@@ -173,6 +173,7 @@ def build_status_event(
     save_wav: bool | None = None,
     wav_path: str | None = None,
     previous_sink: SinkInfoResponse | None = None,
+    previous_source: SourceInfoResponse | None = None,
     include_voices: bool = False,
 ) -> dict[str, Any]:
     """Build a ``status`` WebSocket event payload."""
@@ -196,10 +197,15 @@ def build_status_event(
         "elapsed_s": status.elapsed_s,
         "save_wav": resolved_save_wav,
         "wav_path": resolved_wav_path,
+        "capture_mic": status.capture_mic,
+        "mic_status": status.mic_status,
         "sink": status.sink.model_dump() if status.sink is not None else None,
+        "source": status.source.model_dump() if status.source is not None else None,
     }
     if previous_sink is not None:
         payload["previous_sink"] = previous_sink.model_dump()
+    if previous_source is not None:
+        payload["previous_source"] = previous_source.model_dump()
     if include_voices or event == "snapshot":
         payload["voices"] = [voice.model_dump() for voice in status.voices]
     return payload

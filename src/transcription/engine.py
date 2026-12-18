@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from collections.abc import Callable
 from typing import Any
@@ -91,6 +92,7 @@ class WhisperTranscriber:
         self._model: Any = None
         self._device_resolution: DeviceResolution | None = None
         self._model_load_time_s: float | None = None
+        self._lock = threading.Lock()
 
     @property
     def config(self) -> TranscriptionConfig:
@@ -165,73 +167,74 @@ class WhisperTranscriber:
 
     def load(self) -> DeviceResolution:
         """Load the configured Whisper model, applying CPU fallback on CUDA errors if enabled."""
-        if self._model is not None and self._device_resolution is not None:
-            return self._device_resolution
+        with self._lock:
+            if self._model is not None and self._device_resolution is not None:
+                return self._device_resolution
 
-        start_t = time.perf_counter()
+            start_t = time.perf_counter()
 
-        if self._config.device == "cpu":
+            if self._config.device == "cpu":
+                try:
+                    self._model = self._instantiate_model(
+                        model_name=self._config.model_name,
+                        device="cpu",
+                        compute_type=self._config.compute_type,
+                    )
+                except Exception as exc:
+                    raise ModelLoadError(
+                        f"Failed to load Whisper model '{self._config.model_name}' on CPU "
+                        f"(compute_type={self._config.compute_type}): {exc}"
+                    ) from exc
+
+                self._model_load_time_s = max(0.0, time.perf_counter() - start_t)
+                self._device_resolution = DeviceResolution(
+                    requested_device="cpu",
+                    active_device="cpu",
+                    model_name=self._config.model_name,
+                    compute_type=self._config.compute_type,
+                    fell_back_to_cpu=False,
+                    fallback_reason=None,
+                )
+                return self._device_resolution
+
+            self._cuda_bootstrapper()
+            probe = self._cuda_probe()
+            issues = _cuda_probe_issues(probe, self._config.compute_type)
+            if issues:
+                reason = "; ".join(issues)
+                if self._config.auto_fallback_to_cpu:
+                    return self._load_cpu_fallback(reason=reason, start_t=start_t)
+                raise ModelLoadError(
+                    f"CUDA is not ready for faster-whisper ({reason}). "
+                    "Run with --device cpu to use CPU mode."
+                )
+
             try:
                 self._model = self._instantiate_model(
                     model_name=self._config.model_name,
-                    device="cpu",
+                    device="cuda",
                     compute_type=self._config.compute_type,
                 )
             except Exception as exc:
+                reason = f"CUDA model load failed: {exc}"
+                if self._config.auto_fallback_to_cpu:
+                    return self._load_cpu_fallback(reason=reason, start_t=start_t)
                 raise ModelLoadError(
-                    f"Failed to load Whisper model '{self._config.model_name}' on CPU "
-                    f"(compute_type={self._config.compute_type}): {exc}"
+                    f"Failed to load Whisper model '{self._config.model_name}' on CUDA "
+                    f"(compute_type={self._config.compute_type}): {exc}. "
+                    "Run with --device cpu to use CPU mode."
                 ) from exc
 
             self._model_load_time_s = max(0.0, time.perf_counter() - start_t)
             self._device_resolution = DeviceResolution(
-                requested_device="cpu",
-                active_device="cpu",
+                requested_device="cuda",
+                active_device="cuda",
                 model_name=self._config.model_name,
                 compute_type=self._config.compute_type,
                 fell_back_to_cpu=False,
                 fallback_reason=None,
             )
             return self._device_resolution
-
-        self._cuda_bootstrapper()
-        probe = self._cuda_probe()
-        issues = _cuda_probe_issues(probe, self._config.compute_type)
-        if issues:
-            reason = "; ".join(issues)
-            if self._config.auto_fallback_to_cpu:
-                return self._load_cpu_fallback(reason=reason, start_t=start_t)
-            raise ModelLoadError(
-                f"CUDA is not ready for faster-whisper ({reason}). "
-                "Run with --device cpu to use CPU mode."
-            )
-
-        try:
-            self._model = self._instantiate_model(
-                model_name=self._config.model_name,
-                device="cuda",
-                compute_type=self._config.compute_type,
-            )
-        except Exception as exc:
-            reason = f"CUDA model load failed: {exc}"
-            if self._config.auto_fallback_to_cpu:
-                return self._load_cpu_fallback(reason=reason, start_t=start_t)
-            raise ModelLoadError(
-                f"Failed to load Whisper model '{self._config.model_name}' on CUDA "
-                f"(compute_type={self._config.compute_type}): {exc}. "
-                "Run with --device cpu to use CPU mode."
-            ) from exc
-
-        self._model_load_time_s = max(0.0, time.perf_counter() - start_t)
-        self._device_resolution = DeviceResolution(
-            requested_device="cuda",
-            active_device="cuda",
-            model_name=self._config.model_name,
-            compute_type=self._config.compute_type,
-            fell_back_to_cpu=False,
-            fallback_reason=None,
-        )
-        return self._device_resolution
 
     def transcribe_window(
         self,
@@ -258,17 +261,18 @@ class WhisperTranscriber:
 
         t0 = time.perf_counter()
         try:
-            raw_segments, info = self._model.transcribe(
-                window.audio,
-                language=self._config.language,
-                task="transcribe",
-                beam_size=self._config.beam_size,
-                condition_on_previous_text=self._config.condition_on_previous_text,
-                no_speech_threshold=self._config.no_speech_threshold,
-                vad_filter=self._config.vad_filter,
-                vad_parameters=vad_parameters,
-            )
-            materialized = list(raw_segments)
+            with self._lock:
+                raw_segments, info = self._model.transcribe(
+                    window.audio,
+                    language=self._config.language,
+                    task="transcribe",
+                    beam_size=self._config.beam_size,
+                    condition_on_previous_text=self._config.condition_on_previous_text,
+                    no_speech_threshold=self._config.no_speech_threshold,
+                    vad_filter=self._config.vad_filter,
+                    vad_parameters=vad_parameters,
+                )
+                materialized = list(raw_segments)
         except TranscriptionError:
             raise
         except Exception as exc:

@@ -59,6 +59,9 @@ def test_index_html_structure_accessibility_and_zero_external_cdns() -> None:
         "notifications-container",
         "meeting-title-input",
         "save-wav-toggle",
+        "capture-mic-toggle",
+        "source-chip",
+        "source-name",
         "btn-record",
         "btn-stop",
         "live-transcript-list",
@@ -76,6 +79,8 @@ def test_index_html_structure_accessibility_and_zero_external_cdns() -> None:
 
     assert "Gravar" in html
     assert "Parar" in html
+    assert "Incluir microfone" in html
+    assert "Microfone" in html
 
     # No external CDN scripts, stylesheets, or links
     external_refs = re.findall(r"""(?:src|href)\s*=\s*["']https?://""", html, flags=re.IGNORECASE)
