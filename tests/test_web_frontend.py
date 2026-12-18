@@ -64,6 +64,7 @@ def test_index_html_structure_accessibility_and_zero_external_cdns() -> None:
         "source-name",
         "btn-record",
         "btn-stop",
+        "btn-new-transcription",
         "live-transcript-list",
         "btn-scroll-bottom",
         "voices-list",
@@ -79,6 +80,7 @@ def test_index_html_structure_accessibility_and_zero_external_cdns() -> None:
 
     assert "Gravar" in html
     assert "Parar" in html
+    assert "Nova transcrição" in html
     assert "Incluir microfone" in html
     assert "Microfone" in html
 

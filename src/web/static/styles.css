@@ -551,6 +551,7 @@ select {
 
 .controls-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
@@ -907,6 +908,16 @@ select {
 }
 
 /* Responsive */
+@media (max-width: 1100px) {
+  .controls-grid {
+    grid-template-columns: minmax(220px, 1fr) auto;
+  }
+
+  .controls-actions {
+    grid-column: 1 / -1;
+  }
+}
+
 @media (max-width: 960px) {
   .live-workspace,
   .meetings-workspace {
@@ -940,7 +951,7 @@ select {
 
   .controls-actions .btn,
   .export-buttons .btn {
-    flex: 1;
+    flex: 1 1 auto;
   }
 }
 
