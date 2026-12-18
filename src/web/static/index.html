@@ -3,22 +3,319 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Record Meet</title>
+  <title>Record Meet — Transcrição Local</title>
+  <link
+    rel="icon"
+    type="image/svg+xml"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231e293b'/%3E%3Ccircle cx='16' cy='16' r='7' fill='%23ef4444'/%3E%3C/svg%3E"
+  >
+  <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
-  <main>
-    <h1>Record Meet</h1>
-    <p>Servidor local ativo.</p>
-    <ul>
-      <li><code>GET /api/status</code></li>
-      <li><code>POST /api/recordings/start</code></li>
-      <li><code>POST /api/recordings/stop</code></li>
-      <li><code>GET /api/meetings</code></li>
-      <li><code>GET /api/meetings/{id}</code></li>
-      <li><code>GET /api/meetings/{id}/export?format=txt|md</code></li>
-      <li><code>POST / PATCH /api/meetings/{id}/voices/{voice_id}</code></li>
-      <li><code>WS /ws</code></li>
-    </ul>
-  </main>
+  <div class="app-shell">
+    <header class="app-header">
+      <div class="header-brand">
+        <div class="brand-mark" aria-hidden="true"></div>
+        <div>
+          <h1 class="brand-title">Record Meet</h1>
+          <p class="brand-subtitle">Gravação e transcrição local</p>
+        </div>
+      </div>
+
+      <div class="header-telemetry" aria-label="Status do sistema">
+        <div class="telemetry-chip status-chip" id="status-badge" data-state="idle">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="status-label">Parado</span>
+        </div>
+
+        <div class="telemetry-chip mono" id="elapsed-chip" title="Tempo decorrido">
+          <span class="chip-label">Tempo</span>
+          <span id="elapsed-time" aria-live="off">00:00</span>
+        </div>
+
+        <div class="telemetry-chip" id="device-chip" title="Modo de inferência">
+          <span class="chip-label">Modo</span>
+          <span id="device-mode">CPU</span>
+        </div>
+
+        <div class="telemetry-chip" id="sink-chip" hidden title="Dispositivo de áudio (PipeWire)">
+          <span class="chip-label">Áudio</span>
+          <span id="sink-name">—</span>
+        </div>
+
+        <div class="telemetry-chip ws-chip" id="ws-badge" data-ws="disconnected">
+          <span class="ws-dot" aria-hidden="true"></span>
+          <span id="ws-label">Desconectado</span>
+        </div>
+      </div>
+    </header>
+
+    <section class="alerts-region" aria-label="Avisos do sistema">
+      <div id="banners-container" class="banners-stack" aria-live="polite"></div>
+      <div id="notifications-container" class="notifications-stack" aria-live="assertive"></div>
+    </section>
+
+    <nav class="tabs-nav" role="tablist" aria-label="Seções principais">
+      <button
+        type="button"
+        id="tab-live"
+        class="tab-button is-active"
+        role="tab"
+        aria-selected="true"
+        aria-controls="panel-live"
+        tabindex="0"
+        data-tab="live"
+      >
+        Ao vivo
+      </button>
+      <button
+        type="button"
+        id="tab-meetings"
+        class="tab-button"
+        role="tab"
+        aria-selected="false"
+        aria-controls="panel-meetings"
+        tabindex="-1"
+        data-tab="meetings"
+      >
+        Reuniões
+      </button>
+      <button
+        type="button"
+        id="tab-export"
+        class="tab-button"
+        role="tab"
+        aria-selected="false"
+        aria-controls="panel-export"
+        tabindex="-1"
+        data-tab="export"
+      >
+        Exportar
+      </button>
+    </nav>
+
+    <main class="app-main">
+      <!-- Aba: Ao vivo -->
+      <section
+        id="panel-live"
+        class="tab-panel"
+        role="tabpanel"
+        aria-labelledby="tab-live"
+      >
+        <section class="card controls-card" aria-label="Controles de gravação">
+          <div class="controls-grid">
+            <div class="field-group">
+              <label for="meeting-title-input" class="field-label">
+                Título da reunião <span class="field-hint">(opcional)</span>
+              </label>
+              <input
+                type="text"
+                id="meeting-title-input"
+                class="text-input"
+                placeholder="Ex.: Alinhamento semanal"
+                autocomplete="off"
+                maxlength="200"
+              >
+            </div>
+
+            <label class="checkbox-toggle" for="save-wav-toggle">
+              <input type="checkbox" id="save-wav-toggle">
+              <span>Salvar áudio (.wav)</span>
+            </label>
+
+            <div class="controls-actions">
+              <button type="button" id="btn-record" class="btn btn-primary">
+                Gravar
+              </button>
+              <button type="button" id="btn-stop" class="btn btn-danger" disabled>
+                Parar
+              </button>
+            </div>
+          </div>
+
+          <div id="live-meeting-meta" class="meeting-meta-bar" hidden></div>
+        </section>
+
+        <div class="live-workspace">
+          <section class="card transcript-card" aria-label="Transcrição ao vivo">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Transcrição ao vivo</h2>
+                <p id="live-segment-count" class="card-subtitle">0 falas registradas</p>
+              </div>
+            </div>
+
+            <div class="transcript-viewport">
+              <div
+                id="live-transcript-list"
+                class="transcript-list"
+                role="log"
+                aria-live="polite"
+                aria-relevant="additions text"
+              ></div>
+              <button
+                type="button"
+                id="btn-scroll-bottom"
+                class="scroll-bottom-btn"
+                hidden
+              >
+                Novas falas ↓
+              </button>
+            </div>
+          </section>
+
+          <aside class="card voices-card" aria-label="Vozes detectadas">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Vozes detectadas</h2>
+                <p id="voices-subtitle" class="card-subtitle">
+                  Identifique quem fala para atualizar a transcrição
+                </p>
+              </div>
+            </div>
+
+            <div id="voices-degraded-note" class="inline-notice inline-notice-warning" hidden></div>
+            <div id="voices-list" class="voices-list"></div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- Aba: Reuniões -->
+      <section
+        id="panel-meetings"
+        class="tab-panel"
+        role="tabpanel"
+        aria-labelledby="tab-meetings"
+        hidden
+      >
+        <div class="meetings-workspace">
+          <section class="card meetings-list-card" aria-label="Reuniões salvas">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Reuniões salvas</h2>
+                <p id="meetings-count" class="card-subtitle">Carregando histórico...</p>
+              </div>
+              <button type="button" id="btn-refresh-meetings" class="btn btn-secondary btn-sm">
+                Atualizar
+              </button>
+            </div>
+
+            <div id="meetings-list-state" class="state-box" hidden></div>
+            <ul id="meetings-list" class="meetings-list" aria-label="Lista de reuniões"></ul>
+          </section>
+
+          <section class="card meeting-detail-card" aria-label="Detalhes da reunião">
+            <div id="meeting-detail-empty" class="empty-state">
+              Selecione uma reunião à esquerda para visualizar a transcrição completa.
+            </div>
+
+            <div id="meeting-detail-content" hidden>
+              <div class="card-header detail-header">
+                <div>
+                  <h2 id="detail-title" class="card-title"></h2>
+                  <p id="detail-meta" class="card-subtitle"></p>
+                </div>
+                <div class="detail-export-actions">
+                  <button type="button" id="btn-detail-export-txt" class="btn btn-secondary btn-sm">
+                    Exportar .txt
+                  </button>
+                  <button type="button" id="btn-detail-export-md" class="btn btn-secondary btn-sm">
+                    Exportar .md
+                  </button>
+                </div>
+              </div>
+
+              <div id="detail-voices-section" class="detail-voices" hidden>
+                <h3 class="section-label">Vozes desta reunião</h3>
+                <div id="detail-voices-list" class="voices-list voices-list-compact"></div>
+              </div>
+
+              <div id="detail-transcript-list" class="transcript-list detail-transcript"></div>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- Aba: Exportar -->
+      <section
+        id="panel-export"
+        class="tab-panel"
+        role="tabpanel"
+        aria-labelledby="tab-export"
+        hidden
+      >
+        <section class="card export-card" aria-label="Exportar transcrição">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Exportar transcrição</h2>
+              <p class="card-subtitle">
+                Baixe a transcrição em texto simples (.txt) ou Markdown (.md)
+              </p>
+            </div>
+            <button type="button" id="btn-refresh-export" class="btn btn-secondary btn-sm">
+              Atualizar lista
+            </button>
+          </div>
+
+          <div class="export-controls">
+            <div class="field-group export-select-group">
+              <label for="export-meeting-select" class="field-label">Reunião</label>
+              <select id="export-meeting-select" class="select-input">
+                <option value="">Selecione uma reunião...</option>
+              </select>
+            </div>
+
+            <div class="export-buttons">
+              <button type="button" id="btn-download-txt" class="btn btn-primary" disabled>
+                Baixar .txt
+              </button>
+              <button type="button" id="btn-download-md" class="btn btn-primary" disabled>
+                Baixar .md
+              </button>
+            </div>
+          </div>
+
+          <div class="preview-toolbar">
+            <span class="section-label">Pré-visualização (opcional)</span>
+            <div class="preview-mode-group" role="group" aria-label="Formato da pré-visualização">
+              <button
+                type="button"
+                id="btn-preview-off"
+                class="btn btn-ghost btn-sm is-active"
+                data-preview-mode="off"
+              >
+                Ocultar
+              </button>
+              <button
+                type="button"
+                id="btn-preview-txt"
+                class="btn btn-ghost btn-sm"
+                data-preview-mode="txt"
+                disabled
+              >
+                Ver .txt
+              </button>
+              <button
+                type="button"
+                id="btn-preview-md"
+                class="btn btn-ghost btn-sm"
+                data-preview-mode="md"
+                disabled
+              >
+                Ver .md
+              </button>
+            </div>
+          </div>
+
+          <div id="export-preview-box" class="export-preview" hidden>
+            <div id="export-preview-status" class="card-subtitle"></div>
+            <pre id="export-preview-content" class="preview-pre"></pre>
+          </div>
+        </section>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="/static/app.js"></script>
 </body>
 </html>
