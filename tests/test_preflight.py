@@ -10,8 +10,10 @@ import pytest
 from config import Settings
 from preflight import (
     CudaProbeResult,
+    DatabaseProbeResult,
     PreflightStatus,
     probe_cuda_runtime,
+    probe_database_connection,
     run_preflight,
 )
 from runtime import (
@@ -242,3 +244,64 @@ def test_probe_cuda_runtime_handles_torch_is_available_exception(
     assert result.torch_available is False
     assert result.error is not None
     assert "driver error" in result.error
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "sqlite:///tmp/record_meet.db",
+        "postgresql+asyncpg://rm:SecretPass99@127.0.0.1:5432/record_meet",
+    ],
+)
+def test_preflight_invalid_database_url_errors_without_leaking_password(bad_url: str) -> None:
+    settings = _settings(device="cpu", database_url=bad_url)
+    report = run_preflight(settings, which=lambda _: "/usr/bin/pw-record")
+
+    assert report.ok is False
+    db_check = next(c for c in report.checks if c.name == "database_url")
+    assert db_check.status == PreflightStatus.ERROR
+    assert "SecretPass99" not in db_check.message
+
+
+def test_preflight_optional_db_probe_reports_reachable_and_unreachable() -> None:
+    secret = "HiddenDbSecret123"
+    settings = _settings(
+        device="cpu",
+        database_url=f"postgresql://rm:{secret}@127.0.0.1:5432/record_meet",
+    )
+
+    ok_report = run_preflight(
+        settings,
+        which=lambda _: "/usr/bin/pw-record",
+        db_probe=lambda _: DatabaseProbeResult(
+            reachable=True,
+            safe_url="postgresql+psycopg://rm:***@127.0.0.1:5432/record_meet",
+        ),
+    )
+    ok_check = next(c for c in ok_report.checks if c.name == "database_url")
+    assert ok_report.ok is True
+    assert ok_check.status == PreflightStatus.OK
+    assert secret not in ok_check.message
+
+    fail_report = run_preflight(
+        settings,
+        which=lambda _: "/usr/bin/pw-record",
+        db_probe=lambda _: DatabaseProbeResult(
+            reachable=False,
+            safe_url="postgresql+psycopg://rm:***@127.0.0.1:5432/record_meet",
+            error=f"connection refused for {secret}",
+        ),
+    )
+    fail_check = next(c for c in fail_report.checks if c.name == "database_url")
+    assert fail_report.ok is False
+    assert fail_check.status == PreflightStatus.ERROR
+    assert secret not in fail_check.message
+    assert fail_check.hint is not None
+
+
+def test_probe_database_connection_returns_error_when_unconfigured() -> None:
+    settings = _settings(device="cpu", database_url=None)
+    result = probe_database_connection(settings)
+    assert result.reachable is False
+    assert result.safe_url is None
+    assert result.error is not None
